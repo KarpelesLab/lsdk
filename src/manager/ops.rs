@@ -947,6 +947,11 @@ pub struct VersionRelation {
     pub version: String,
     pub mcu: String,
     pub bootloader: String,
+    /// When the final firmware entry was added to the catalog (ISO 8601).
+    pub firmware_created: String,
+    /// Last change to the final firmware entry (ISO 8601): any later edit,
+    /// such as a new OS updater, moves it.
+    pub firmware_modified: String,
 }
 
 /// Short device name for a catalog device version: the model id (`nanox`,
@@ -995,6 +1000,8 @@ impl Manager {
                         version: version.clone(),
                         mcu: m.name.clone(),
                         bootloader,
+                        firmware_created: f.date_creation.clone().unwrap_or_default(),
+                        firmware_modified: f.date_last_modified.clone().unwrap_or_default(),
                     });
                 }
             }
@@ -1007,6 +1014,8 @@ impl Manager {
                 crate::model::parse_version(&r.mcu),
                 r.mcu.clone(),
                 r.bootloader.clone(),
+                r.firmware_created.clone(),
+                r.firmware_modified.clone(),
             )
         };
         rows.sort_by_key(key);
