@@ -952,6 +952,11 @@ pub struct VersionRelation {
     /// Last change to the final firmware entry (ISO 8601): any later edit,
     /// such as a new OS updater, moves it.
     pub firmware_modified: String,
+    /// Personalization of the final firmware entry (e.g. `perso_11`).
+    pub perso: String,
+    /// Catalog name of the final firmware entry (e.g. `1.6.1-rc2`): unique
+    /// per device version, so it tells apart entries sharing a `version`.
+    pub name: String,
 }
 
 /// Short device name for a catalog device version: the model id (`nanox`,
@@ -1002,6 +1007,8 @@ impl Manager {
                         bootloader,
                         firmware_created: f.date_creation.clone().unwrap_or_default(),
                         firmware_modified: f.date_last_modified.clone().unwrap_or_default(),
+                        perso: f.perso.clone().unwrap_or_default(),
+                        name: f.name.clone(),
                     });
                 }
             }
@@ -1016,6 +1023,8 @@ impl Manager {
                 r.bootloader.clone(),
                 r.firmware_created.clone(),
                 r.firmware_modified.clone(),
+                r.perso.clone(),
+                r.name.clone(),
             )
         };
         rows.sort_by_key(key);

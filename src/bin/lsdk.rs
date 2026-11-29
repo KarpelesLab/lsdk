@@ -2673,17 +2673,20 @@ async fn run(cli: Cli) -> Result<()> {
             cmd: FirmwareCmd::Table { provider, out },
         } => {
             let rows = manager.version_table(*provider).await?;
-            let mut csv =
-                String::from("device,version,mcu,bootloader,firmware_created,firmware_modified\n");
+            let mut csv = String::from(
+                "device,version,mcu,bootloader,firmware_created,firmware_modified,perso,name\n",
+            );
             for r in &rows {
                 csv.push_str(&format!(
-                    "{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{},{}\n",
                     r.device,
                     r.version,
                     r.mcu,
                     r.bootloader,
                     r.firmware_created,
-                    r.firmware_modified
+                    r.firmware_modified,
+                    r.perso,
+                    r.name
                 ));
             }
             match out {
