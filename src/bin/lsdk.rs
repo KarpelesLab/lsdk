@@ -2674,18 +2674,17 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let rows = manager.version_table(*provider).await?;
             let mut csv = String::from(
-                "device,version,mcu,bootloader,firmware_created,firmware_modified,perso,name\n",
+                "device,version,mcu,bootloader,firmware_created,firmware_modified,name\n",
             );
             for r in &rows {
                 csv.push_str(&format!(
-                    "{},{},{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{}\n",
                     r.device,
                     r.version,
                     r.mcu,
                     r.bootloader,
                     r.firmware_created,
                     r.firmware_modified,
-                    r.perso,
                     r.name
                 ));
             }
