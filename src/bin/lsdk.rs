@@ -569,6 +569,29 @@ enum AppCmd {
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
+    /// Download (capture) an app's install stream from the vendor HSM without
+    /// installing it: resolves the app by name in the catalog, then relays the
+    /// `/install` stream. With `--device-key` it captures against an emulated
+    /// device (nothing is flashed); against a real device it installs the app.
+    Download {
+        /// App name as in `lsdk catalog` (e.g. "Bitcoin"). Matched
+        /// case-insensitively against the catalog name and display name.
+        name: String,
+        /// Emulate a device from a dumped SE key instead of the connected one,
+        /// so the stream is only captured.
+        #[arg(long)]
+        device_key: Option<std::path::PathBuf>,
+        /// Override the emulated device's GET_VERSION (hex): sets the target id
+        /// and OS version used to resolve the catalog.
+        #[arg(long)]
+        as_version: Option<String>,
+        /// Directory to write the captured `.fw` / `.log` into.
+        #[arg(long, default_value = ".")]
+        out: std::path::PathBuf,
+        /// Output file base name (default: the app's firmware file name).
+        #[arg(long)]
+        label: Option<String>,
+    },
 }
 
 /// App image and install options (`app load`, console `install`).
@@ -2532,6 +2555,75 @@ async fn run(cli: Cli) -> Result<()> {
                 let root = root_key(key.as_ref())?;
                 let mut chan = lsdk::scp::SecureChannel::open(&d, &root, &mut scp_progress).await?;
                 print(&chan.list_apps().await?);
+            }
+            AppCmd::Download {
+                name,
+                device_key,
+                as_version,
+                out,
+                label,
+            } => {
+                std::fs::create_dir_all(out)
+                    .map_err(|e| Error::App(format!("{}: {e}", out.display())))?;
+                let dev = match device_key {
+                    Some(path) => {
+                        let mut t = lsdk::transport::keyfile::KeyFileTransport::open(path)?;
+                        if let Some(v) = as_version {
+                            let raw = hex::decode(v.trim_start_matches("0x")).map_err(|e| {
+                                Error::InvalidInput(format!("--as-version: {e}"))
+                            })?;
+                            t.set_get_version(raw);
+                        }
+                        apdu_log::note(format_args!("emulating a device from {}", path.display()));
+                        Device::new(Link::Keyfile(Box::new(t)))
+                    }
+                    None => open(&cli)?,
+                };
+                // Emulated device logs its own decrypted trace; a real device is
+                // captured through apdu_log (wire only) and actually installs.
+                let emulated = device_key.is_some();
+                let os = dev.get_version().await?;
+                let apps = manager.catalog(&os).await?;
+                let app = apps
+                    .iter()
+                    .find(|a| {
+                        a.version_name.eq_ignore_ascii_case(name)
+                            || a.version_display_name
+                                .as_deref()
+                                .is_some_and(|d| d.eq_ignore_ascii_case(name))
+                    })
+                    .ok_or_else(|| {
+                        Error::App(format!(
+                            "app {name:?} not in the catalog for {} (target {:#x}); see `lsdk catalog`",
+                            os.se_version, os.target_id
+                        ))
+                    })?;
+                let base = label.clone().unwrap_or_else(|| {
+                    app.firmware.rsplit('/').next().unwrap_or("app").to_string()
+                });
+                let log = out.join(format!("{base}.log"));
+                if !emulated {
+                    apdu_log::start(&log)?;
+                }
+                apdu_log::note(format_args!(
+                    "download app {} (perso {}, target {:#x})",
+                    app.firmware, app.perso, os.target_id
+                ));
+                eprintln!("> downloading {} -> {}", app.version_name, log.display());
+                let r = manager
+                    .install_component(
+                        &dev,
+                        os.target_id,
+                        &app.perso,
+                        &app.firmware,
+                        &app.firmware_key,
+                        &mut progress,
+                    )
+                    .await;
+                write_firmware(&dev, &out.join(format!("{base}.fw")), r.is_ok())?;
+                write_log(&dev, &log)?;
+                eprintln!("> stream captured to {}", log.display());
+                r?;
             }
         },
         Cmd::Meminfo { key } => {
