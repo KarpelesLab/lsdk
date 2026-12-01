@@ -335,19 +335,14 @@ impl KeyFileTransport {
         let args = &plain[1.min(plain.len())..];
         self.log(format!("  cmd {cmd:02x} {}", hex::encode(args)));
         st.fw_cmds.push((cmd, args.to_vec()));
-        let (reply, seal_empty) = match cmd {
-            ins::GET_VERSION => (self.version_payload(), false),
-            // A device with no apps installed returns an EMPTY LIST_APPS body
-            // (verified against a wiped real 1.3.1 over SCP), not an erased
-            // slot: `while !d.is_empty()` in the manager's walk reads empty as
-            // "zero apps". Returning 0xff bytes instead makes migration OSUs
-            // that parse the app list (e.g. nanos 1.4.1-osu, which enumerates
-            // apps to wipe before the 1.3->1.4 bootloader swap) abort. The body
-            // is still sealed (advancing the IV) -- a real device seals it, and
-            // the manager expects LIST_APPS to advance the chain -- so force the
-            // seal path below even though the reply is empty.
-            ins::LIST_APPS | ins::LIST_APPS_CONTINUE => (Vec::new(), true),
-            _ => (Vec::new(), false),
+        let reply = match cmd {
+            ins::GET_VERSION => self.version_payload(),
+            // No apps installed: every slot reads back erased (all 0xff). The
+            // manager walks the slots via LIST_APPS / LIST_APPS_CONTINUE and
+            // stops at the model's slot count, so return an erased slot each
+            // time it asks.
+            ins::LIST_APPS | ins::LIST_APPS_CONTINUE => vec![0xff; 64],
+            _ => Vec::new(),
         };
         self.log(format!("  rsp {}", hex::encode(&reply)));
         // Commands that carry no payload (LOAD, CREATE_APP, CRC, COMMIT, ...)
@@ -355,8 +350,8 @@ impl KeyFileTransport {
         // advance the shared CBC-IV chain, or the next command (especially in
         // the fire-and-forget bulk load phase, where the HSM never reads these
         // responses) decrypts against the wrong IV. Only data-bearing commands
-        // (and the sealed-but-empty LIST_APPS) seal a body.
-        if reply.is_empty() && !seal_empty {
+        // seal a body.
+        if reply.is_empty() {
             Ok(ok(vec![]))
         } else {
             let sealed = st.session.as_mut().unwrap().seal(&reply);
