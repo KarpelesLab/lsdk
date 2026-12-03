@@ -197,16 +197,15 @@ impl RootKey {
 
     /// Signature of `sha256(data)` in the form a device's per-session
     /// ephemeral certificate (`GET_CERTIFICATE` P1=0x80, "sig1") carries:
-    /// low-S normalized, and with `r`/`s` written as their 32 raw bytes
-    /// (leading zeros dropped) with no `0x00` sign padding. The HSM rejects
-    /// a padded (33-byte) integer there, which failed about half the sessions.
+    /// low-S normalized (standard DER otherwise). The HSM rejects a high-S
+    /// signature there, which failed about half the sessions.
     pub fn sign_ephemeral_cert(&self, data: &[u8]) -> Result<Vec<u8>> {
         let sig = self
             .0
             .sign::<Sha256>(data)
             .map_err(|e| Error::App(format!("sign: {e:?}")))?
             .to_low_s();
-        Ok(der_encode_unpadded(&sig))
+        Ok(der_encode(&sig))
     }
 }
 
@@ -222,25 +221,6 @@ pub(crate) fn der_encode(sig: &Secp256k1EcdsaSignature) -> Vec<u8> {
         let mut b: Vec<u8> = v.iter().copied().skip_while(|x| *x == 0).collect();
         if b.is_empty() || b[0] & 0x80 != 0 {
             b.insert(0, 0);
-        }
-        let mut out = vec![0x02, b.len() as u8];
-        out.extend(b);
-        out
-    }
-    let mut body = int(&sig.r_bytes());
-    body.extend(int(&sig.s_bytes()));
-    let mut out = vec![0x30, body.len() as u8];
-    out.extend(body);
-    out
-}
-
-/// Like [`der_encode`], but never prepends a `0x00` to an integer whose high
-/// bit is set (only used for the device ephemeral certificate signature).
-pub(crate) fn der_encode_unpadded(sig: &Secp256k1EcdsaSignature) -> Vec<u8> {
-    fn int(v: &[u8; 32]) -> Vec<u8> {
-        let mut b: Vec<u8> = v.iter().copied().skip_while(|x| *x == 0).collect();
-        if b.is_empty() {
-            b.push(0);
         }
         let mut out = vec![0x02, b.len() as u8];
         out.extend(b);
@@ -491,7 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ephemeral_cert_sig_is_low_s_and_unpadded() {
+    fn ephemeral_cert_sig_is_low_s() {
         let key = RootKey::from_bytes(&[7u8; 32]).unwrap();
         let pubkey = key.public_key();
         for i in 0u32..200 {
@@ -499,15 +479,11 @@ mod tests {
             let der = key.sign_ephemeral_cert(&msg).unwrap();
             assert_eq!(der[0], 0x30);
             assert_eq!(der[1] as usize, der.len() - 2);
-            let (rl, sl) = (der[3] as usize, der[5 + der[3] as usize] as usize);
-            assert!(
-                rl <= 32 && sl <= 32,
-                "no 0x00-padded integer: {}",
-                hex::encode(&der)
-            );
-            let (_, s) = der_decode(&der).unwrap();
-            let sig = Secp256k1EcdsaSignature::from_components(&der_decode(&der).unwrap().0, &s);
+            let (r, s) = der_decode(&der).unwrap();
+            let sig = Secp256k1EcdsaSignature::from_components(&r, &s);
             assert!(sig.is_low_s());
+            // Standard DER: the encoding round-trips exactly (r padded when needed).
+            assert_eq!(der_encode(&sig), der);
             assert!(verify(&pubkey, &msg, &der));
         }
     }
