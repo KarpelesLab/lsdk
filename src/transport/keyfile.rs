@@ -273,7 +273,7 @@ impl KeyFileTransport {
                 signed.extend_from_slice(&device_nonce);
                 signed.extend_from_slice(&host_nonce);
                 signed.extend_from_slice(&eph_pub);
-                let sig = self.device.sign(&signed)?;
+                let sig = self.device.sign_ephemeral_cert(&signed)?;
                 let mut cert = lv(&[]); // empty header
                 cert.extend(lv(&eph_pub));
                 cert.extend(lv(&sig));
