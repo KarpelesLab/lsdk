@@ -54,6 +54,73 @@ pub fn known_issuers() -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// Data the issuer signs in a device certificate: `0x02 || header || device_pubkey`.
+fn certificate_signed_data(header: &[u8], device_public_key: &[u8]) -> Vec<u8> {
+    let mut d = vec![0x02];
+    d.extend_from_slice(header);
+    d.extend_from_slice(device_public_key);
+    d
+}
+
+/// Name of the first of `issuers` that signed the device certificate
+/// (`header`, `device_public_key`, DER `signature`), if any.
+pub fn certificate_issuer(
+    issuers: &[(String, Vec<u8>)],
+    header: &[u8],
+    device_public_key: &[u8],
+    signature: &[u8],
+) -> Option<String> {
+    let signed = certificate_signed_data(header, device_public_key);
+    issuers
+        .iter()
+        .find(|(_, k)| verify(k, &signed, signature))
+        .map(|(n, _)| n.clone())
+}
+
+/// A message signed with a device attestation key, with the device
+/// certificate that ties the key to an issuer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct DeviceMessageCheck {
+    /// Certificate signed by a trusted issuer and message signed by the
+    /// certified device key.
+    pub valid: bool,
+    /// Name of the trusted issuer key that signed the device certificate.
+    pub issuer: Option<String>,
+    /// The message signature (ECDSA over `sha256(message)`) is valid for the
+    /// device key.
+    pub signature_valid: bool,
+    /// `sha256(device_public_key)` (hex), a short fingerprint of the key.
+    pub device_key_sha256: String,
+}
+
+/// Check a message signed with a device attestation key: the device
+/// certificate (`header`, `certificate_signature`) must be signed by one of
+/// `issuers`, and `message_signature` (DER ECDSA over `sha256(message)`) by
+/// `device_public_key`. No device needed.
+///
+/// The device firmware does not sign arbitrary data with this key, so a valid
+/// signature over a free-form message means its private key is known outside
+/// the secure element.
+pub fn verify_device_message(
+    issuers: &[(String, Vec<u8>)],
+    device_public_key: &[u8],
+    header: &[u8],
+    certificate_signature: &[u8],
+    message: &[u8],
+    message_signature: &[u8],
+) -> DeviceMessageCheck {
+    let issuer = certificate_issuer(issuers, header, device_public_key, certificate_signature);
+    let signature_valid = verify(device_public_key, message, message_signature);
+    DeviceMessageCheck {
+        valid: issuer.is_some() && signature_valid,
+        issuer,
+        signature_valid,
+        device_key_sha256: hex::encode(sha256(device_public_key)),
+    }
+}
+
 /// Events reported during the check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -430,14 +497,8 @@ pub async fn offline_genuine_check<T: Transport>(
     let header = rd.lv()?.to_vec();
     let device_pub = rd.lv()?.to_vec();
     let cert_sig = rd.lv()?.to_vec();
-    let mut signed = vec![0x02];
-    signed.extend_from_slice(&header);
-    signed.extend_from_slice(&device_pub);
-
-    let issuer = issuers
-        .iter()
-        .find(|(_, k)| verify(k, &signed, &cert_sig))
-        .map(|(n, _)| n.clone());
+    let signed = certificate_signed_data(&header, &device_pub);
+    let issuer = certificate_issuer(issuers, &header, &device_pub, &cert_sig);
 
     // Device ephemeral key signed by the device key (live proof).
     on_event(AttestationEvent::Attesting);
@@ -499,6 +560,35 @@ mod tests {
         assert!(!verify(&pubkey, b"other", &der));
         let candidates = recover_candidates(msg, &der);
         assert!(candidates.contains(&hex::encode(pubkey)));
+    }
+
+    #[test]
+    fn device_message() {
+        let h = |s: &str| hex::decode(s).unwrap();
+        let device = h(
+            "048d1d035c96ea3e3469b2038748e40ebbc404565d7aebc6d934c58b0968bc9779349fbfec0a77840ed40d86cfee911ae6760541ff94500de58533cfc9915eea28",
+        );
+        let header = h("10d24058bc5523");
+        let cert = h(
+            "304502210091bfb213d0c8a8aa0e866a8d0cb215e3018026d2d0c27583a13a1246f2c12281022066678deede820b639c66d1aa972ba5e1499103ad64ee9ce1def54574fd8f2858",
+        );
+        let msg =
+            b"Genuine device key extracted by Mark Karpeles on 2026-11-30, should be revoked.";
+        let sig = h(
+            "30440220787fe2f3c35f0bafc60bfb8c91fdcb52137371cc9e993464c974b3be974e766002207745d8eb1723ecc174a2ddc56a17930886be77ffeef474f654dd7336790e82f5",
+        );
+        let issuers = known_issuers();
+        let r = verify_device_message(&issuers, &device, &header, &cert, msg, &sig);
+        assert!(r.valid);
+        assert_eq!(r.issuer.as_deref(), Some(KNOWN_ISSUER_KEYS[0].0));
+        assert_eq!(
+            r.device_key_sha256,
+            "2e79bd1d810682655b9c1a606e831a708c99d7983ba8afba98034558535f4373"
+        );
+        let r = verify_device_message(&issuers, &device, &header, &cert, b"other", &sig);
+        assert!(!r.valid && !r.signature_valid && r.issuer.is_some());
+        let r = verify_device_message(&issuers, &device, b"\x00", &cert, msg, &sig);
+        assert!(!r.valid && r.issuer.is_none() && r.signature_valid);
     }
 
     #[test]

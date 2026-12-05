@@ -151,6 +151,60 @@ pub fn root_public_key(private_key: &str) -> JsResult<String> {
     ))
 }
 
+/// Check a message signed with a device attestation key (no device needed).
+/// All binary arguments are hex; `message` is the text, signed as UTF-8.
+/// `issuerKey` (optional): the issuer the certificate should chain to; a key
+/// that is not one of the pinned vendor keys is checked, but reported with
+/// `issuerPinned: false`. Without it, the pinned keys are tried.
+#[wasm_bindgen(js_name = verifyDeviceMessage)]
+pub fn verify_device_message(
+    device_public_key: &str,
+    certificate_header: &str,
+    certificate_signature: &str,
+    message: &str,
+    message_signature: &str,
+    issuer_key: Option<String>,
+) -> JsResult<JsValue> {
+    let h = |what: &str, v: &str| {
+        hex::decode(v.trim().trim_start_matches("0x"))
+            .map_err(|e| js_err(Error::InvalidInput(format!("{what}: {e}"))))
+    };
+    let device = h("device key", device_public_key)?;
+    let header = h("certificate header", certificate_header)?;
+    let cert_sig = h("certificate signature", certificate_signature)?;
+    let msg_sig = h("message signature", message_signature)?;
+    let pinned = crate::attestation::known_issuers();
+    let (issuers, issuer_pinned) = match issuer_key.filter(|k| !k.trim().is_empty()) {
+        None => (pinned, true),
+        Some(k) => {
+            let k = h("issuer key", &k)?;
+            match pinned.into_iter().find(|(_, p)| *p == k) {
+                Some(p) => (vec![p], true),
+                None => (vec![("issuer key from the link".to_string(), k)], false),
+            }
+        }
+    };
+    let r = crate::attestation::verify_device_message(
+        &issuers,
+        &device,
+        &header,
+        &cert_sig,
+        message.as_bytes(),
+        &msg_sig,
+    );
+    let mut v = serde_json::to_value(&r).map_err(|e| js_err(Error::App(e.to_string())))?;
+    v["issuerPinned"] = issuer_pinned.into();
+    v["issuerPublicKey"] = match &r.issuer {
+        Some(n) => issuers
+            .iter()
+            .find(|(m, _)| m == n)
+            .map(|(_, k)| hex::encode(k))
+            .into(),
+        None => serde_json::Value::Null,
+    };
+    to_js(&v)
+}
+
 /// Metadata of an app ELF (name, version, flags, API level, target id...).
 #[wasm_bindgen(js_name = appImageInfo)]
 pub fn app_image_info(elf: &[u8]) -> JsResult<JsValue> {
