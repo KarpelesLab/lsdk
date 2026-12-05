@@ -2569,9 +2569,8 @@ async fn run(cli: Cli) -> Result<()> {
                     Some(path) => {
                         let mut t = lsdk::transport::keyfile::KeyFileTransport::open(path)?;
                         if let Some(v) = as_version {
-                            let raw = hex::decode(v.trim_start_matches("0x")).map_err(|e| {
-                                Error::InvalidInput(format!("--as-version: {e}"))
-                            })?;
+                            let raw = hex::decode(v.trim_start_matches("0x"))
+                                .map_err(|e| Error::InvalidInput(format!("--as-version: {e}")))?;
                             t.set_get_version(raw);
                         }
                         apdu_log::note(format_args!("emulating a device from {}", path.display()));
