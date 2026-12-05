@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/KarpelesLab/lsdk/compare/v0.3.0...v0.3.1) - 2026-12-05
+
+### Other
+
+- restore KeyFileTransport::take_firmware_ihex, deprecated (since 0.4.0), rebuilt from the captured secure command stream (lossy: overlapping LOADs keep the last bytes); drains the same capture as take_firmware_stream
+- rustfmt the app download --as-version parsing (CI Format step)
+- verify.html checks a message signed with a device attestation key (device certificate against the pinned issuer or a given one, ECDSA over sha256(message)), data in the URL fragment, form to build the link; attestation::verify_device_message / certificate_issuer, wasm verifyDeviceMessage
+- keyfile device: sig1 keeps standard (0x00-padded) DER, only low-S normalized
+- keyfile device: sign the ephemeral certificate (sig1) low-S and without 0x00 integer padding
+- app download <NAME> -- capture an app's install stream from the HSM
+- Reapply "emulator: LIST_APPS of a no-apps device is an empty (sealed) body, not 0xff"
+- Revert "emulator: LIST_APPS of a no-apps device is an empty (sealed) body, not 0xff"
+- LIST_APPS of a no-apps device is an empty (sealed) body, not 0xff
+- firmware table: drop the perso column (constant, the catalog name tells entries apart)
+- firmware table: add perso and catalog name columns (name tells apart release candidates sharing a version)
+- firmware table: add the final firmware's catalog creation and last-modified dates
+- firmware table: CSV of device/version/MCU/bootloader relations from the manager API
+- one subcommand per FACTORY_TEST sub-test, guard backup-serial read
+- small change in onboard_dev.sh
+- add set-cxport and set-certificate, named FACTORY_TEST sub-tests
+- firmware mcu <version> [--bootloader]: flash a given MCU or bootloader from bootloader mode
+- device found in bootloader mode restarts into its OS before anything is flashed
+- firmware update --skip-mcu: install the final firmware without flashing the MCU
+- compare bootloader versions numerically, refuse a bootloader downgrade
+- expose a device over TCP in Speculos's APDU protocol
+- firmware from-log: rebuild a .fw command stream from a decrypted session log
+- firmware download: write the stream to .fw~, rename to .fw only on success
+- firmware download: write the secure command stream (.fw) instead of Intel HEX
+
 ## [0.3.0](https://github.com/KarpelesLab/lsdk/compare/v0.2.0...v0.3.0) - 2026-11-24
 
 ### Fixed
