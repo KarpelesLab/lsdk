@@ -379,6 +379,27 @@ impl KeyFileTransport {
         Some(crate::scp::format_stream(&cmds))
     }
 
+    /// Take the firmware captured from the secure LOAD stream so far as an
+    /// Intel HEX string (addresses preserved, gaps left out), clearing it for
+    /// the next component. `None` if nothing was loaded.
+    ///
+    /// Lossy: LOADs are merged into one address map (overlapping writes keep
+    /// the last bytes) and region switches leave no trace. It drains the same
+    /// capture as [`take_firmware_stream`](Self::take_firmware_stream).
+    #[cfg(feature = "scp")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "Intel HEX loses overlapping writes and region switches; use take_firmware_stream"
+    )]
+    pub fn take_firmware_ihex(&self) -> Option<String> {
+        let cmds = std::mem::take(&mut self.state.borrow_mut().fw_cmds);
+        let segs = load_segments(&cmds);
+        if segs.is_empty() {
+            return None;
+        }
+        Some(to_ihex(&segs))
+    }
+
     /// Take the session trace (wire APDUs, decrypted secure commands, and the
     /// ephemeral key / nonces), clearing it for the next component. `None` if
     /// nothing was traced.
@@ -390,6 +411,95 @@ impl KeyFileTransport {
             Some(lines.join("\n") + "\n")
         }
     }
+}
+
+/// `(address, bytes)` of each LOAD in a secure command stream: SET_LOAD_OFFSET
+/// gives the region's byte base, each LOAD is `[in-region offset: 2 BE][data]`.
+#[cfg(feature = "scp")]
+fn load_segments(cmds: &[(u8, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {
+    use crate::scp::ins;
+    let mut base = 0usize;
+    let mut segs = Vec::new();
+    for (cmd, args) in cmds {
+        match *cmd {
+            ins::SET_LOAD_OFFSET => {
+                if let Some(b) = args.get(..4) {
+                    base = u32::from_be_bytes(b.try_into().unwrap()) as usize;
+                }
+            }
+            ins::LOAD => {
+                let (rel, data) = if args.len() >= 2 {
+                    (u16::from_be_bytes([args[0], args[1]]) as usize, &args[2..])
+                } else {
+                    (0, &args[..])
+                };
+                segs.push(((base + rel) as u32, data.to_vec()));
+            }
+            _ => {}
+        }
+    }
+    segs
+}
+
+/// Render (offset, bytes) segments as an Intel HEX file: 16-byte data records,
+/// type-04 extended-linear-address records when the upper 16 bits change, and
+/// an EOF record. Overlapping/out-of-order writes resolve last-writer-wins.
+#[cfg(feature = "scp")]
+fn to_ihex(segments: &[(u32, Vec<u8>)]) -> String {
+    use std::collections::BTreeMap;
+    fn emit(out: &mut String, addr: u16, kind: u8, data: &[u8]) {
+        let mut sum = (data.len() as u8)
+            .wrapping_add((addr >> 8) as u8)
+            .wrapping_add(addr as u8)
+            .wrapping_add(kind);
+        for b in data {
+            sum = sum.wrapping_add(*b);
+        }
+        out.push_str(&format!(":{:02X}{:04X}{:02X}", data.len(), addr, kind));
+        for b in data {
+            out.push_str(&format!("{b:02X}"));
+        }
+        out.push_str(&format!("{:02X}\n", (!sum).wrapping_add(1)));
+    }
+    let mut map: BTreeMap<u32, u8> = BTreeMap::new();
+    for (off, data) in segments {
+        for (i, b) in data.iter().enumerate() {
+            map.insert(off + i as u32, *b);
+        }
+    }
+    let mut out = String::new();
+    let mut upper: Option<u16> = None;
+    let mut run: Vec<u8> = Vec::new();
+    let mut run_addr = 0u32;
+    let mut next: Option<u32> = None;
+    for (&addr, &b) in &map {
+        // Flush the current run on a gap, a 64 KiB page change, or 16 bytes.
+        let breaks = !run.is_empty()
+            && (next != Some(addr) || (run_addr >> 16) != (addr >> 16) || run.len() >= 16);
+        if breaks {
+            let hi = (run_addr >> 16) as u16;
+            if upper != Some(hi) {
+                emit(&mut out, 0, 0x04, &hi.to_be_bytes());
+                upper = Some(hi);
+            }
+            emit(&mut out, run_addr as u16, 0x00, &run);
+            run.clear();
+        }
+        if run.is_empty() {
+            run_addr = addr;
+        }
+        run.push(b);
+        next = Some(addr + 1);
+    }
+    if !run.is_empty() {
+        let hi = (run_addr >> 16) as u16;
+        if upper != Some(hi) {
+            emit(&mut out, 0, 0x04, &hi.to_be_bytes());
+        }
+        emit(&mut out, run_addr as u16, 0x00, &run);
+    }
+    out.push_str(":00000001FF\n");
+    out
 }
 
 impl Transport for KeyFileTransport {
@@ -451,6 +561,26 @@ fn parse_ini(text: &str) -> BTreeMap<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ihex_from_stream() {
+        use crate::scp::ins;
+        let cmds = vec![
+            (ins::SET_LOAD_OFFSET, vec![0, 0x01, 0xec, 0]),
+            (ins::LOAD, vec![0, 0x10, 0xaa, 0xbb]),
+            (ins::FLUSH, vec![]),
+            // Overlapping rewrite: the last bytes win.
+            (ins::LOAD, vec![0, 0x11, 0xcc]),
+        ];
+        assert_eq!(
+            load_segments(&cmds),
+            vec![(0x1ec10, vec![0xaa, 0xbb]), (0x1ec11, vec![0xcc])]
+        );
+        assert_eq!(
+            to_ihex(&load_segments(&cmds)),
+            ":020000040001F9\n:02EC1000AACC8C\n:00000001FF\n"
+        );
+    }
     use crate::attestation::offline_genuine_check;
     use crate::device::Device;
 
