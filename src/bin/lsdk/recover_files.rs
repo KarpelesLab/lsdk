@@ -22,11 +22,7 @@ fn write_json(file: &mut File, value: &impl Serialize) -> std::io::Result<()> {
 
 pub fn save_config(path: &Path, conf: &RecoverConfig) -> Result<()> {
     conf.validate()?;
-    let err = |e| Error::App(format!("{}: {e}", path.display()));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent(path)).map_err(err)?;
-    write_json(tmp.as_file_mut(), conf).map_err(err)?;
-    tmp.persist_noclobber(path).map_err(|e| err(e.error))?;
-    Ok(())
+    super::write_private(path, &serde_json::to_vec_pretty(conf)?, false)
 }
 
 pub struct Output {
