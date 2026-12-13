@@ -54,13 +54,13 @@ hsm = ["serde", "dep:serde", "dep:serde_json", "dep:rsurl"]
 ## High level manager operations (requires manager-api + hsm)
 manager = ["manager-api", "hsm"]
 ## Ethereum app client (transactions built with outscript)
-eth = ["dep:outscript", "outscript/evm", "dep:num-bigint"]
+eth = ["dep:outscript", "outscript/evm"]
 ## Bitcoin app client: wallet policies, PSBT signing (PSBT/tx building via outscript)
 btc = ["dep:outscript", "outscript/bitcoin", "dep:purecrypto"]
 ## Solana app client (transactions built with outscript)
 sol = ["dep:outscript", "outscript/solana"]
 ## Legacy BTChip family (HW.1, original Nano): setup, PIN, addresses, message and P2PKH signing
-btchip = ["dep:purecrypto"]
+btchip = ["dep:purecrypto", "dep:unicode-normalization", "dep:js-sys", "dep:web-sys", "dep:wasm-bindgen-futures"]
 ## All app clients
 apps = ["eth", "btc", "sol", "btchip"]
 ## Everything usable on native targets
@@ -75,7 +75,8 @@ serde = ["dep:serde"]
 [dependencies]
 thiserror = "2"
 hex = "0.4"
-outscript = { version = "0.2.7", default-features = false, features = ["std"], optional = true }
+outscript = { version = "0.4.2", default-features = false, features = ["std"], optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 purecrypto = { version = "0.10", default-features = false, features = ["std", "hash", "hazmat-secp256k1"], optional = true }
 num-bigint = { version = "0.4", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }

@@ -1528,7 +1528,7 @@ impl HwDevice {
         psbt_b64: String,
     ) -> JsResult<JsValue> {
         let kind = btc::AddressType::parse(&kind).map_err(js_err)?;
-        let bytes = outscript::psbt::Psbt::decode_base64(psbt_b64.trim())
+        let bytes = outscript::base64::decode(psbt_b64.trim())
             .map_err(|e| js_err(Error::InvalidInput(format!("{e:?}"))))?;
         let app = btc::BtcApp::new(&self.device);
         let policy = app
@@ -1626,8 +1626,8 @@ impl HwDevice {
         let from = app.get_address(&p, false).await.map_err(js_err)?;
         let lamports: u64 = eth::parse_units(&amount, 9)
             .map_err(js_err)?
-            .try_into()
-            .map_err(|_| js_err(Error::InvalidInput("amount too large".into())))?;
+            .to_u64()
+            .ok_or_else(|| js_err(Error::InvalidInput("amount too large".into())))?;
         let mut tx = sol::build_transfer(&from, &to, lamports, &blockhash).map_err(js_err)?;
         let sig = app.sign_tx(&p, &mut tx).await.map_err(js_err)?;
         let raw = tx

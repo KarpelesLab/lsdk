@@ -1806,7 +1806,7 @@ fn path(s: &str) -> Result<DerivationPath> {
     s.parse()
 }
 
-fn wei(gwei: &str) -> Result<num_bigint::BigInt> {
+fn wei(gwei: &str) -> Result<eth::U256> {
     eth::parse_units(gwei, 9)
 }
 
@@ -3360,7 +3360,7 @@ async fn run(cli: Cli) -> Result<()> {
                     psbt,
                 } => {
                     let kind = btc::AddressType::parse(kind)?;
-                    let bytes = outscript::psbt::Psbt::decode_base64(psbt.trim())
+                    let bytes = outscript::base64::decode(psbt.trim())
                         .map_err(|e| Error::InvalidInput(format!("{e:?}")))?;
                     let policy = app.default_policy(kind, *testnet, *account).await?;
                     let signed = app.sign_psbt_into(&bytes, &policy, None).await?;
@@ -3526,8 +3526,8 @@ async fn run(cli: Cli) -> Result<()> {
                     let p = path(p)?;
                     let from = app.get_address(&p, false).await?;
                     let lamports: u64 = eth::parse_units(amount, 9)?
-                        .try_into()
-                        .map_err(|_| Error::InvalidInput("amount too large".into()))?;
+                        .to_u64()
+                        .ok_or_else(|| Error::InvalidInput("amount too large".into()))?;
                     let mut tx = sol::build_transfer(&from, to, lamports, blockhash)?;
                     app.sign_tx(&p, &mut tx).await?;
                     let raw = tx.to_bytes().map_err(|e| Error::App(format!("{e:?}")))?;

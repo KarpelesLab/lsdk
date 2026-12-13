@@ -5,14 +5,13 @@
 //! [`EthApp::sign_tx`] writes the signature back into the transaction, ready
 //! to be serialized with [`EvmTx::to_bytes`] and broadcast.
 
-use num_bigint::{BigInt, Sign};
-
 use crate::apdu::{Apdu, Reader, StatusWord};
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::path::DerivationPath;
 use crate::transport::Transport;
 
+pub use outscript::U256;
 pub use outscript::evmabi::AbiValue;
 pub use outscript::evmtx::{EvmTx, EvmTxType};
 
@@ -73,6 +72,13 @@ mod hex32 {
 }
 
 impl EthSignature {
+    fn apply(&self, tx: &mut EvmTx) {
+        tx.y = U256::from(self.v);
+        tx.r = U256::from_be_bytes(&self.r).expect("32-byte signature scalar");
+        tx.s = U256::from_be_bytes(&self.s).expect("32-byte signature scalar");
+        tx.signed = true;
+    }
+
     /// `r || s || v` (65 bytes, `v` as one byte), the usual message signature encoding.
     pub fn to_rsv(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(65);
@@ -151,6 +157,9 @@ impl<'d, T: Transport> EthApp<'d, T> {
         let addr_ascii = String::from_utf8_lossy(r.lv()?).into_owned();
         let raw = hex::decode(addr_ascii.trim_start_matches("0x"))
             .map_err(|e| Error::InvalidResponse(format!("address: {e}")))?;
+        if raw.len() != 20 {
+            return Err(Error::InvalidResponse("invalid address length".into()));
+        }
         let chain_code = if chain_code {
             Some(hex::encode(r.bytes(32)?))
         } else {
@@ -169,7 +178,9 @@ impl<'d, T: Transport> EthApp<'d, T> {
         path: &DerivationPath,
         unsigned_tx: &[u8],
     ) -> Result<EthSignature> {
-        let (chain_id, typed) = unsigned_tx_info(unsigned_tx)?;
+        let tx = parse_unsigned(unsigned_tx)?;
+        let chain_id = tx.chain_id;
+        let typed = tx.tx_type != EvmTxType::Legacy;
         let mut payload = path.encode();
         payload.extend_from_slice(unsigned_tx);
         let chunks = safe_chunks(&payload, if typed { None } else { Some(chain_id) });
@@ -185,15 +196,11 @@ impl<'d, T: Transport> EthApp<'d, T> {
 
     /// Sign an [`EvmTx`] and store the signature in it.
     pub async fn sign_tx(&self, path: &DerivationPath, tx: &mut EvmTx) -> Result<EthSignature> {
-        tx.signed = false;
         let unsigned = tx
             .sign_bytes()
             .map_err(|e| Error::InvalidInput(format!("{e:?}")))?;
         let sig = self.sign_transaction(path, &unsigned).await?;
-        tx.signed = true;
-        tx.y = BigInt::from(sig.v);
-        tx.r = BigInt::from_bytes_be(Sign::Plus, &sig.r);
-        tx.s = BigInt::from_bytes_be(Sign::Plus, &sig.s);
+        sig.apply(tx);
         Ok(sig)
     }
 
@@ -248,67 +255,22 @@ impl<'d, T: Transport> EthApp<'d, T> {
 
 /// Build the signed encoding of an unsigned transaction and its signature.
 pub fn assemble_signed(unsigned: &[u8], sig: &EthSignature) -> Result<Vec<u8>> {
-    use outscript::rlp::{RlpItem, decode_one, encode_list};
-    let (_, typed) = unsigned_tx_info(unsigned)?;
-    let trim = |b: &[u8]| -> Vec<u8> { b.iter().skip_while(|x| **x == 0).copied().collect() };
-    if typed {
-        let mut tx = EvmTx::parse_transaction(unsigned)
-            .map_err(|e| Error::InvalidInput(format!("{e:?}")))?;
-        tx.signed = true;
-        tx.y = BigInt::from(sig.v);
-        tx.r = BigInt::from_bytes_be(Sign::Plus, &sig.r);
-        tx.s = BigInt::from_bytes_be(Sign::Plus, &sig.s);
-        return tx
-            .to_bytes()
-            .map_err(|e| Error::InvalidInput(format!("{e:?}")));
-    }
-    let (item, _) = decode_one(unsigned).map_err(|e| Error::InvalidInput(format!("{e:?}")))?;
-    let mut fields = item
-        .as_list()
-        .ok_or_else(|| Error::InvalidInput("not a list".into()))?[..6]
-        .to_vec();
-    fields.push(RlpItem::uint(sig.v));
-    fields.push(RlpItem::Bytes(trim(&sig.r)));
-    fields.push(RlpItem::Bytes(trim(&sig.s)));
-    Ok(encode_list(&fields))
+    let mut tx = parse_unsigned(unsigned)?;
+    sig.apply(&mut tx);
+    tx.to_bytes()
+        .map_err(|e| Error::InvalidInput(format!("{e:?}")))
 }
 
-/// Chain id and "typed" flag of an unsigned transaction encoding.
-///
-/// Unsigned legacy transactions end with the EIP-155 `(chain_id, 0, 0)`
-/// trailer (or nothing for pre-EIP-155), which must not be read as `v, r, s`.
-fn unsigned_tx_info(unsigned: &[u8]) -> Result<(u64, bool)> {
-    let bad = |e: String| Error::InvalidInput(format!("invalid transaction: {e}"));
-    match unsigned.first() {
-        Some(&b) if b >= 0xc0 => {
-            let (item, rest) =
-                outscript::rlp::decode_one(unsigned).map_err(|e| bad(format!("{e:?}")))?;
-            if !rest.is_empty() {
-                return Err(bad("trailing data".into()));
-            }
-            let fields = item.as_list().ok_or_else(|| bad("not a list".into()))?;
-            match fields.len() {
-                6 => Ok((0, false)),
-                9 => {
-                    let cid = fields[6]
-                        .as_bytes()
-                        .ok_or_else(|| bad("bad chain id".into()))?;
-                    let cid = outscript::rlp::decode_uint64_checked(cid)
-                        .map_err(|e| bad(format!("{e:?}")))?;
-                    Ok((cid, false))
-                }
-                n => Err(bad(format!("unexpected legacy field count {n}"))),
-            }
-        }
-        Some(&t) if t < 0x80 => {
-            let tx = EvmTx::parse_transaction(unsigned).map_err(|e| bad(format!("{e:?}")))?;
-            if tx.signed {
-                return Err(bad("transaction is already signed".into()));
-            }
-            Ok((tx.chain_id, true))
-        }
-        _ => Err(bad("empty or malformed".into())),
+// OutScript distinguishes the EIP-155 (chain_id, 0, 0) trailer from a
+// signature. Checking both legacy and typed transactions here keeps signed
+// and malformed bytes out of the signing and reassembly paths.
+fn parse_unsigned(unsigned: &[u8]) -> Result<EvmTx> {
+    let tx = EvmTx::parse_transaction(unsigned)
+        .map_err(|e| Error::InvalidInput(format!("invalid transaction: {e:?}")))?;
+    if tx.signed {
+        return Err(Error::InvalidInput("transaction is already signed".into()));
     }
+    Ok(tx)
 }
 
 /// Parse `v(1) r(32) s(32)`. `tx` = `(chain_id, typed)` to reconstruct `v`.
@@ -381,7 +343,7 @@ fn safe_chunks(payload: &[u8], legacy_chain_id: Option<u64>) -> Vec<&[u8]> {
 }
 
 /// Parse a decimal amount (`"1.5"`) into base units with `decimals` digits.
-pub fn parse_units(amount: &str, decimals: u32) -> Result<BigInt> {
+pub fn parse_units(amount: &str, decimals: u32) -> Result<U256> {
     let amount = amount.trim();
     let (int, frac) = amount.split_once('.').unwrap_or((amount, ""));
     if frac.len() > decimals as usize {
@@ -392,29 +354,30 @@ pub fn parse_units(amount: &str, decimals: u32) -> Result<BigInt> {
     if int.is_empty() && frac.is_empty() {
         return Err(Error::InvalidInput("empty amount".into()));
     }
-    let digits = format!("{int}{frac:0<width$}", width = decimals as usize);
+    let digits = format!("{int}{frac}");
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::InvalidInput(format!("invalid amount {amount:?}")));
     }
-    BigInt::parse_bytes(
-        if digits.is_empty() {
-            b"0"
-        } else {
-            digits.as_bytes()
-        },
-        10,
-    )
-    .ok_or_else(|| Error::InvalidInput(format!("invalid amount {amount:?}")))
+    let overflow = || Error::InvalidInput("amount exceeds uint256".into());
+    let mut value: U256 = digits.parse().map_err(|_| overflow())?;
+    if !value.is_zero() {
+        // Nonzero amounts overflow within 78 multiplications, even if the
+        // caller supplied an unusually large number of decimal places.
+        for _ in frac.len()..decimals as usize {
+            value = value.checked_mul(10u64.into()).ok_or_else(overflow)?;
+        }
+    }
+    Ok(value)
 }
 
 /// Build the calldata of an ERC-20 `transfer(to, amount)`.
-pub fn erc20_transfer_data(to: &str, amount: &BigInt) -> Result<Vec<u8>> {
+pub fn erc20_transfer_data(to: &str, amount: &U256) -> Result<Vec<u8>> {
     let to = outscript::address::parse_evm_address(to)
         .map_err(|e| Error::InvalidInput(format!("{e:?}")))?;
     let mut tx = EvmTx::default();
     tx.call(
         "transfer(address,uint256)",
-        &[AbiValue::Out(to), AbiValue::Uint(amount.clone())],
+        &[AbiValue::Out(to), AbiValue::Uint(*amount)],
     )
     .map_err(|e| Error::InvalidInput(format!("{e:?}")))?;
     Ok(tx.data)
@@ -449,13 +412,11 @@ mod tests {
             tx.chain_id = cid;
             tx.nonce = 1;
             tx.gas = 21000;
-            tx.gas_fee_cap = BigInt::from(1);
+            tx.gas_fee_cap = U256::ONE;
             tx.to = "0x0000000000000000000000000000000000000001".into();
             let b = tx.sign_bytes().unwrap();
-            assert_eq!(
-                unsigned_tx_info(&b).unwrap(),
-                (cid, ty != EvmTxType::Legacy)
-            );
+            let parsed = parse_unsigned(&b).unwrap();
+            assert_eq!((parsed.chain_id, parsed.tx_type), (cid, ty));
         }
     }
 
@@ -466,9 +427,9 @@ mod tests {
         tx.chain_id = 137;
         tx.nonce = 3;
         tx.gas = 21000;
-        tx.gas_fee_cap = BigInt::from(30_000_000_000u64);
+        tx.gas_fee_cap = U256::from(30_000_000_000u64);
         tx.to = "0x0000000000000000000000000000000000000001".into();
-        tx.value = BigInt::from(5);
+        tx.value = U256::from(5u64);
         let unsigned = tx.sign_bytes().unwrap();
         let sig = EthSignature {
             v: 310,
@@ -476,13 +437,12 @@ mod tests {
             s: [2; 32],
         };
         tx.signed = true;
-        tx.y = BigInt::from(310);
-        tx.r = BigInt::from_bytes_be(Sign::Plus, &[1; 32]);
-        tx.s = BigInt::from_bytes_be(Sign::Plus, &[2; 32]);
-        assert_eq!(
-            assemble_signed(&unsigned, &sig).unwrap(),
-            tx.to_bytes().unwrap()
-        );
+        tx.y = U256::from(310u64);
+        tx.r = U256::from_be_bytes(&[1; 32]).unwrap();
+        tx.s = U256::from_be_bytes(&[2; 32]).unwrap();
+        let signed = tx.to_bytes().unwrap();
+        assert_eq!(assemble_signed(&unsigned, &sig).unwrap(), signed);
+        assert!(assemble_signed(&signed, &sig).is_err());
     }
 
     #[test]
@@ -493,13 +453,17 @@ mod tests {
         );
         assert_eq!(parse_units("0.000001", 6).unwrap().to_string(), "1");
         assert!(parse_units("1.0000001", 6).is_err());
+        assert!(parse_units("1.2.3", 18).is_err());
+        assert_eq!(parse_units(&U256::MAX.to_string(), 0).unwrap(), U256::MAX);
+        assert!(parse_units("1", u32::MAX).is_err());
+        assert_eq!(parse_units("0", u32::MAX).unwrap(), U256::ZERO);
     }
 
     #[test]
     fn erc20() {
         let d = erc20_transfer_data(
             "0x0000000000000000000000000000000000000001",
-            &BigInt::from(5),
+            &U256::from(5u64),
         )
         .unwrap();
         assert_eq!(&d[..4], &[0xa9, 0x05, 0x9c, 0xbb]);
