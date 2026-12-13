@@ -165,12 +165,10 @@ impl Manager {
 
     /// Run the genuine check.
     ///
-    /// It proves the secure element is authentic and its firmware unmodified,
-    /// not that the rest of the device is free of added hardware (spy
-    /// implants...): only buying directly from the manufacturer guarantees that.
-    ///
-    /// Returns `true` if the HSM vouches for the device. The user has to
-    /// allow the secure channel on the device.
+    /// Returns `true` when the configured HSM accepts the attestation. The
+    /// user has to allow the secure channel on the device. This check cannot
+    /// establish the physical integrity of the wallet or detect added hardware.
+    /// An emulator with the device's private key may also pass.
     pub async fn genuine_check<T: Transport>(
         &self,
         device: &Device<T>,
@@ -194,8 +192,8 @@ impl Manager {
     /// Vendor endorsement: the HSM opens a secure channel, has the device
     /// generate the endorsement key of `slot` and stores a certificate signed
     /// by the vendor's own endorsement owner key (`endorse`, default
-    /// [`VENDOR_ENDORSEMENT_KEY`]). Apps can then prove to third parties that
-    /// they run on a genuine device. This replaces any key already in the slot.
+    /// [`VENDOR_ENDORSEMENT_KEY`]). Apps can then present this endorsement to
+    /// third parties. This replaces any key already in the slot.
     pub async fn vendor_endorse<T: Transport>(
         &self,
         device: &Device<T>,
@@ -601,7 +599,8 @@ impl Manager {
     }
 
     /// Step 1 of a firmware update: install the OS updater. The user confirms
-    /// on the device; it then reboots (the transport must be reopened).
+    /// on the device. Reopen the transport and verify the new state, since
+    /// the reboot can interrupt the final reply.
     pub async fn install_osu<T: Transport>(
         &self,
         device: &Device<T>,
@@ -628,20 +627,15 @@ impl Manager {
                 ("firmwareKey", &update.osu.firmware_key),
             ],
         );
-        match hsm::run(device.transport(), &url, on_event).await {
-            // The device reboots at the end of the bulk phase, losing the link is expected.
-            Ok(_) | Err(Error::Disconnected) => Ok(()),
-            Err(e) => Err(e),
-        }
+        hsm::run_firmware(device.transport(), &url, on_event).await
     }
 
     /// Run a vendor `/install` session for an explicit firmware component
     /// (`perso` / `firmware` / `firmwareKey` from the catalog) and relay it to
     /// `device`, without any device-state precondition. The firmware is
-    /// streamed from the HSM, so with APDU logging (or an emulated device)
-    /// this captures ("downloads") the firmware without flashing real
-    /// hardware. The device reboot at the end (lost link) is treated as
-    /// success.
+    /// streamed from the HSM. **This installs on a connected device**, even
+    /// with APDU logging enabled. Use an emulated transport for capture only.
+    /// A lost reply leaves the outcome unknown and is returned as an error.
     pub async fn install_component<T: Transport>(
         &self,
         device: &Device<T>,
@@ -665,10 +659,9 @@ impl Manager {
                 ("firmwareKey", firmware_key),
             ],
         );
-        match hsm::run(device.transport(), &url, on_event).await {
-            Ok(_) | Err(Error::Disconnected) => Ok(()),
-            Err(e) => Err(e),
-        }
+        hsm::run(device.transport(), &url, on_event)
+            .await
+            .map(|_| ())
     }
 
     /// Whether [`Self::install_final_firmware`] is needed after the OS updater
@@ -679,6 +672,7 @@ impl Manager {
 
     /// Last step on devices where [`Self::needs_final_install`]: with the device
     /// running the OS updater (it shows "Update"), install the final firmware.
+    /// Reconnect and verify the installed version before reporting success.
     pub async fn install_final_firmware<T: Transport>(
         &self,
         device: &Device<T>,
@@ -714,16 +708,13 @@ impl Manager {
                 ("firmwareKey", key),
             ],
         );
-        match hsm::run(device.transport(), &url, on_event).await {
-            // The device reboots at the end, losing the link is expected.
-            Ok(_) | Err(Error::Disconnected) => Ok(()),
-            Err(e) => Err(e),
-        }
+        hsm::run_firmware(device.transport(), &url, on_event).await
     }
 
     /// Step 2 (only when [`FirmwareUpdate::should_flash_mcu`]): with the device in
     /// bootloader mode, flash the MCU or the bootloader. Repeat (reopening the
-    /// transport each time) while the device stays in bootloader mode.
+    /// transport each time) while the device stays in bootloader mode and
+    /// its version changes. Verify the result after reconnecting.
     pub async fn flash_mcu<T: Transport>(
         &self,
         device: &Device<T>,
@@ -897,11 +888,8 @@ impl Manager {
             "/mcu",
             &[("targetId", &target), ("version", version)],
         );
-        match hsm::run(device.transport(), &url, on_event).await {
-            // The device reboots at the end, losing the link is expected.
-            Ok(_) | Err(Error::Disconnected) => Ok(kind),
-            Err(e) => Err(e),
-        }
+        hsm::run_firmware(device.transport(), &url, on_event).await?;
+        Ok(kind)
     }
 
     /// Language packs available for the device's firmware.

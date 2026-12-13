@@ -147,7 +147,7 @@ pub async fn run<T: Transport + ?Sized>(
     url: &str,
     on_event: &mut dyn FnMut(HsmEvent),
 ) -> Result<HsmOutcome> {
-    run_inner(transport, url, on_event, false).await
+    run_inner(transport, url, on_event, Session::Normal).await
 }
 
 /// Like [`run`], but answers an empty successful response with `"9000"`
@@ -158,14 +158,33 @@ pub async fn run_legacy<T: Transport + ?Sized>(
     url: &str,
     on_event: &mut dyn FnMut(HsmEvent),
 ) -> Result<HsmOutcome> {
-    run_inner(transport, url, on_event, true).await
+    run_inner(transport, url, on_event, Session::Legacy).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Session {
+    Normal,
+    Legacy,
+    Firmware,
+}
+
+/// Only for firmware steps followed by a fresh device state check. A reboot
+/// may lose the last reply after the device accepted the preceding blocks.
+#[cfg(feature = "manager-api")]
+pub(crate) async fn run_firmware<T: Transport + ?Sized>(
+    transport: &T,
+    url: &str,
+    on_event: &mut dyn FnMut(HsmEvent),
+) -> Result<()> {
+    run_inner(transport, url, on_event, Session::Firmware).await?;
+    Ok(())
 }
 
 async fn run_inner<T: Transport + ?Sized>(
     transport: &T,
     url: &str,
     on_event: &mut dyn FnMut(HsmEvent),
-    legacy: bool,
+    session: Session,
 ) -> Result<HsmOutcome> {
     let mut ws = WsConn::connect(url).await?;
     on_event(HsmEvent::Opened);
@@ -228,7 +247,7 @@ async fn run_inner<T: Transport + ?Sized>(
                 let reply = serde_json::json!({
                     "nonce": msg.nonce.unwrap_or(Value::Null),
                     "response": response,
-                    "data": if legacy && resp.data.is_empty() && resp.sw.is_ok() {
+                    "data": if session == Session::Legacy && resp.data.is_empty() && resp.sw.is_ok() {
                         "9000".to_owned()
                     } else {
                         hex::encode(&resp.data)
@@ -238,49 +257,7 @@ async fn run_inner<T: Transport + ?Sized>(
             }
             "bulk" => {
                 ws.close().await;
-                let list: Vec<Vec<u8>> = msg
-                    .data
-                    .as_ref()
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| Error::Hsm("invalid bulk payload".into()))?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(hex::decode)
-                    .collect::<core::result::Result<_, _>>()
-                    .map_err(|e| Error::Hsm(format!("bad bulk APDU hex: {e}")))?;
-                let total = list.len();
-                let data_len = |a: &Vec<u8>| a.len().saturating_sub(5);
-                let total_bytes = list.iter().map(data_len).sum();
-                let mut bytes = 0;
-                on_event(HsmEvent::Progress {
-                    index: 0,
-                    total,
-                    bytes,
-                    total_bytes,
-                });
-                for (i, apdu) in list.iter().enumerate() {
-                    let resp = Response::from_raw(transport.exchange(apdu).await?)?;
-                    on_event(HsmEvent::Exchange {
-                        apdu: apdu.clone(),
-                        status: resp.sw.0,
-                    });
-                    if !resp.sw.is_ok() {
-                        let e = map_device_error(resp.sw);
-                        return Err(Error::Hsm(format!(
-                            "{e} at bulk APDU {}/{total} ({}...)",
-                            i + 1,
-                            hex::encode(&apdu[..apdu.len().min(5)])
-                        )));
-                    }
-                    bytes += data_len(apdu);
-                    on_event(HsmEvent::Progress {
-                        index: i + 1,
-                        total,
-                        bytes,
-                        total_bytes,
-                    });
-                }
+                send_bulk(transport, msg.data, session, on_event).await?;
                 return Ok(HsmOutcome {
                     result: None,
                     bulk: true,
@@ -317,9 +294,137 @@ async fn run_inner<T: Transport + ?Sized>(
     }
 }
 
+async fn send_bulk<T: Transport + ?Sized>(
+    transport: &T,
+    data: Option<Value>,
+    session: Session,
+    on_event: &mut dyn FnMut(HsmEvent),
+) -> Result<()> {
+    let list: Vec<Vec<u8>> = data
+        .as_ref()
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Hsm("invalid bulk payload".into()))?
+        .iter()
+        .map(|value| {
+            let hex = value
+                .as_str()
+                .ok_or_else(|| Error::Hsm("invalid bulk APDU".into()))?;
+            hex::decode(hex).map_err(|e| Error::Hsm(format!("bad bulk APDU hex: {e}")))
+        })
+        .collect::<Result<_>>()?;
+    if list.is_empty() || list.iter().any(|a| a.len() < 5) {
+        return Err(Error::Hsm("empty or truncated bulk transfer".into()));
+    }
+    let total = list.len();
+    let data_len = |a: &Vec<u8>| a.len().saturating_sub(5);
+    let total_bytes = list.iter().map(data_len).sum();
+    let mut bytes = 0;
+    on_event(HsmEvent::Progress {
+        index: 0,
+        total,
+        bytes,
+        total_bytes,
+    });
+    for (i, apdu) in list.iter().enumerate() {
+        let raw = match transport.exchange(apdu).await {
+            Err(Error::Disconnected) if session == Session::Firmware && i > 0 && i + 1 == total => {
+                on_event(HsmEvent::Warning {
+                    message: "lost final firmware reply, verify the device after reboot".into(),
+                });
+                return Ok(());
+            }
+            result => result?,
+        };
+        let resp = Response::from_raw(raw)?;
+        on_event(HsmEvent::Exchange {
+            apdu: apdu.clone(),
+            status: resp.sw.0,
+        });
+        if !resp.sw.is_ok() {
+            let e = map_device_error(resp.sw);
+            return Err(Error::Hsm(format!(
+                "{e} at bulk APDU {}/{total} ({}...)",
+                i + 1,
+                hex::encode(&apdu[..apdu.len().min(5)])
+            )));
+        }
+        bytes += data_len(apdu);
+        on_event(HsmEvent::Progress {
+            index: i + 1,
+            total,
+            bytes,
+            total_bytes,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DisconnectAt {
+        index: usize,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl Transport for DisconnectAt {
+        async fn exchange(&self, _: &[u8]) -> Result<Vec<u8>> {
+            let i = self.calls.get();
+            self.calls.set(i + 1);
+            if i == self.index {
+                Err(Error::Disconnected)
+            } else {
+                Ok(vec![0x90, 0])
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_firmware_reboot_can_lose_the_last_reply() {
+        let blocks = serde_json::json!(["e000000000", "e001000000", "e002000000"]);
+        for (session, index) in [
+            (Session::Firmware, 0),
+            (Session::Firmware, 1),
+            (Session::Normal, 2),
+            (Session::Legacy, 2),
+            (Session::Firmware, 2),
+        ] {
+            let t = DisconnectAt {
+                index,
+                calls: Default::default(),
+            };
+            let mut warning = false;
+            let result = send_bulk(&t, Some(blocks.clone()), session, &mut |ev| {
+                warning |= matches!(ev, HsmEvent::Warning { .. });
+            })
+            .await;
+            let reboot = session == Session::Firmware && index == 2;
+            assert_eq!(warning, reboot);
+            assert_eq!(result.is_ok(), reboot);
+            assert_eq!(t.calls.get(), index + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_bulk_does_not_send_partial_data() {
+        let t = DisconnectAt {
+            index: usize::MAX,
+            calls: Default::default(),
+        };
+        for blocks in [
+            serde_json::json!([]),
+            serde_json::json!(["e000000000", null]),
+            serde_json::json!(["e000000000", "01"]),
+        ] {
+            assert!(
+                send_bulk(&t, Some(blocks), Session::Firmware, &mut |_| {})
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(t.calls.get(), 0);
+    }
 
     #[test]
     fn url() {
