@@ -29,18 +29,27 @@ jobs:
       - name: Clippy (native, all features)
         run: cargo clippy --features full --all-targets -- -D warnings
       - name: Clippy (CLI)
-        run: cargo clippy --features cli -- -D warnings
+        run: cargo clippy --features cli --all-targets -- -D warnings
       - name: Clippy (wasm)
         run: cargo clippy --target wasm32-unknown-unknown --no-default-features --features wasm -- -D warnings
       - name: Feature matrix
         run: |
-          for f in "" hid manager-api hsm manager attestation scp loader recover eth btc sol; do
+          for f in "" hid manager-api hsm manager attestation scp loader recover eth btc sol btchip apps serde; do
             echo "::group::features=[$f]"
             cargo check --no-default-features --features "$f"
             echo "::endgroup::"
           done
-      - name: Tests
-        run: cargo test --features full
+      - name: Standalone wasm features
+        run: |
+          for f in btchip apps; do
+            cargo check --target wasm32-unknown-unknown --no-default-features --features "$f"
+          done
+      - name: SDK, CLI and README tests
+        run: cargo test --features cli
+      - name: Documentation
+        run: cargo doc --no-deps --features cli
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   web:
     runs-on: ubuntu-latest
@@ -61,6 +70,8 @@ jobs:
       - run: npm ci
         working-directory: web
       - run: npm run wasm
+        working-directory: web
+      - run: npm test
         working-directory: web
       - run: npm run build
         working-directory: web
