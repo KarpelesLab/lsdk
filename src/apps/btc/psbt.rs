@@ -1,6 +1,9 @@
 //! PSBT helpers: v0 to v2 maps for the app, building, and signature insertion.
 //!
-//! PSBT parsing and editing is done with [`outscript::psbt::Psbt`].
+//! BIP-174 records and finalization use [`outscript::psbt::Psbt`]. The
+//! BIP-370 adapter retains v2 metadata when inserting device signatures.
+
+mod v2;
 
 use outscript::btctx::{BtcTx, BtcTxInput};
 use outscript::psbt::Psbt;
@@ -25,7 +28,11 @@ pub struct PsbtV2Maps {
 
 /// Convert a (v0 or v2) PSBT to v2 maps.
 pub fn v2_maps(bytes: &[u8]) -> Result<PsbtV2Maps> {
-    let psbt = Psbt::parse(bytes).map_err(ps_err)?;
+    let (v0, maps) = v2::parse(bytes)?;
+    if let Some(maps) = maps {
+        return Ok(maps);
+    }
+    let psbt = Psbt::parse(&v0).map_err(ps_err)?;
     let collect = |m: outscript::psbt::Map<'_>| -> PsbtMap {
         m.records()
             .map(|r| (r.key.to_vec(), r.value.to_vec()))
@@ -34,44 +41,27 @@ pub fn v2_maps(bytes: &[u8]) -> Result<PsbtV2Maps> {
     let mut global = collect(psbt.global());
     let mut inputs: Vec<PsbtMap> = psbt.inputs().map(|i| collect(i.map())).collect();
     let mut outputs: Vec<PsbtMap> = psbt.outputs().map(|o| collect(o.map())).collect();
-    let version = psbt
-        .global()
-        .get_type(0xfb)
-        .and_then(|v| v.try_into().ok())
-        .map(u32::from_le_bytes);
-    if version == Some(2) {
-        return Ok(PsbtV2Maps {
-            global,
-            inputs,
-            outputs,
-        });
-    }
     let tx = psbt.unsigned_tx();
-    global.retain(|(k, _)| k.as_slice() != [0x00]);
-    let push = |m: &mut PsbtMap, key: u8, v: Vec<u8>| -> Result<()> {
-        if m.iter().any(|(k, _)| k.as_slice() == [key]) {
-            return Err(Error::InvalidInput(format!(
-                "psbt: unexpected v2 field 0x{key:02x}"
-            )));
-        }
-        m.push((vec![key], v));
-        Ok(())
-    };
-    push(&mut global, 0x02, tx.version().to_le_bytes().to_vec())?;
-    push(&mut global, 0x03, tx.locktime().to_le_bytes().to_vec())?;
-    push(&mut global, 0x04, varint::encode(tx.input_count() as u64))?;
-    push(&mut global, 0x05, varint::encode(tx.output_count() as u64))?;
-    push(&mut global, 0xfb, 2u32.to_le_bytes().to_vec())?;
+    // Replace an explicit version-zero record as well as the unsigned tx.
+    global.retain(|(k, _)| !matches!(k.as_slice(), [0x00] | [0xfb]));
+    // OutScript has already rejected all v2-only fields in this v0 PSBT.
+    global.extend([
+        (vec![0x02], tx.version().to_le_bytes().to_vec()),
+        (vec![0x03], tx.locktime().to_le_bytes().to_vec()),
+        (vec![0x04], varint::encode(tx.input_count() as u64)),
+        (vec![0x05], varint::encode(tx.output_count() as u64)),
+        (vec![0xfb], 2u32.to_le_bytes().to_vec()),
+    ]);
     for (m, txin) in inputs.iter_mut().zip(tx.inputs()) {
         let mut txid = txin.txid;
         txid.reverse(); // internal byte order
-        push(m, 0x0e, txid.to_vec())?;
-        push(m, 0x0f, txin.vout.to_le_bytes().to_vec())?;
-        push(m, 0x10, txin.sequence.to_le_bytes().to_vec())?;
+        m.push((vec![0x0e], txid.to_vec()));
+        m.push((vec![0x0f], txin.vout.to_le_bytes().to_vec()));
+        m.push((vec![0x10], txin.sequence.to_le_bytes().to_vec()));
     }
     for (m, txout) in outputs.iter_mut().zip(tx.outputs()) {
-        push(m, 0x03, txout.amount.to_le_bytes().to_vec())?;
-        push(m, 0x04, txout.script.to_vec())?;
+        m.push((vec![0x03], txout.amount.to_le_bytes().to_vec()));
+        m.push((vec![0x04], txout.script.to_vec()));
     }
     Ok(PsbtV2Maps {
         global,
@@ -146,9 +136,14 @@ pub fn parse_yielded(data: &[u8]) -> Result<PartialSignature> {
 }
 
 /// Insert signatures into a PSBT (`PSBT_IN_PARTIAL_SIG`, `PSBT_IN_TAP_KEY_SIG`,
-/// `PSBT_IN_TAP_SCRIPT_SIG`).
+/// `PSBT_IN_TAP_SCRIPT_SIG`). Preserves the PSBT version and updates the
+/// BIP-370 transaction modification flags for newly signed v2 inputs.
 pub fn insert_signatures(psbt: &[u8], sigs: &[PartialSignature]) -> Result<Vec<u8>> {
-    let mut cur = psbt.to_vec();
+    let (v0, mut maps) = v2::parse(psbt)?;
+    let mut cur = v0.into_owned();
+    let decode = |s: &str| {
+        hex::decode(s).map_err(|_| Error::InvalidInput("invalid signature record hex".into()))
+    };
     for s in sigs {
         let (input, key, value) = match s {
             PartialSignature::Ecdsa {
@@ -157,8 +152,8 @@ pub fn insert_signatures(psbt: &[u8], sigs: &[PartialSignature]) -> Result<Vec<u
                 signature,
             } => {
                 let mut k = vec![0x02];
-                k.extend(hex::decode(pubkey).unwrap_or_default());
-                (*input, k, hex::decode(signature).unwrap_or_default())
+                k.extend(decode(pubkey)?);
+                (*input, k, decode(signature)?)
             }
             PartialSignature::Schnorr {
                 input,
@@ -167,11 +162,7 @@ pub fn insert_signatures(psbt: &[u8], sigs: &[PartialSignature]) -> Result<Vec<u
                 signature,
             } => {
                 let _ = pubkey;
-                (
-                    *input,
-                    vec![0x13],
-                    hex::decode(signature).unwrap_or_default(),
-                )
+                (*input, vec![0x13], decode(signature)?)
             }
             PartialSignature::Schnorr {
                 input,
@@ -180,9 +171,9 @@ pub fn insert_signatures(psbt: &[u8], sigs: &[PartialSignature]) -> Result<Vec<u
                 signature,
             } => {
                 let mut k = vec![0x14];
-                k.extend(hex::decode(pubkey).unwrap_or_default());
-                k.extend(hex::decode(leaf).unwrap_or_default());
-                (*input, k, hex::decode(signature).unwrap_or_default())
+                k.extend(decode(pubkey)?);
+                k.extend(decode(leaf)?);
+                (*input, k, decode(signature)?)
             }
             PartialSignature::Other { .. } => continue,
         };
@@ -190,13 +181,17 @@ pub fn insert_signatures(psbt: &[u8], sigs: &[PartialSignature]) -> Result<Vec<u
             .map_err(ps_err)?
             .set_input_record_to_vec(input, &key, &value)
             .map_err(ps_err)?;
+        if let Some(maps) = &mut maps {
+            maps.insert(input, key, value)?;
+        }
     }
-    Ok(cur)
+    Ok(maps.map_or(cur, |m| m.encode()))
 }
 
 /// Finalize every input and extract the network transaction.
 pub fn finalize_and_extract(psbt: &[u8]) -> Result<Vec<u8>> {
-    let (fin, _) = Psbt::parse(psbt)
+    let (v0, _) = v2::parse(psbt)?;
+    let (fin, _) = Psbt::parse(&v0)
         .map_err(ps_err)?
         .finalize_to_vec()
         .map_err(ps_err)?;
@@ -544,6 +539,27 @@ mod tests {
             }
             let signed = unsigned.sign_input_to_vec(0, &sk).unwrap();
             let raw = finalize_and_extract(&signed).unwrap();
+            // Simulate the app yielding the locally generated signature.
+            // Inserting it into either PSBT version must yield the same tx.
+            let sig = Psbt::parse(&signed)
+                .unwrap()
+                .input(0)
+                .unwrap()
+                .map()
+                .records_of(if tap { 0x13 } else { 0x02 })
+                .next()
+                .unwrap();
+            let mut data = vec![0];
+            let pk = sk.public_key().serialize_compressed();
+            let key = if tap { &pk[1..] } else { &pk[..] };
+            data.push(key.len() as u8);
+            data.extend(key);
+            data.extend(sig.value);
+            let sigs = [parse_yielded(&data).unwrap()];
+            for bytes in [&psbt, &maps.encode()] {
+                let updated = insert_signatures(bytes, &sigs).unwrap();
+                assert_eq!(finalize_and_extract(&updated).unwrap(), raw);
+            }
             let tx = BtcTx::from_bytes(&raw).unwrap();
             let spent = unsigned.utxo(0).unwrap();
             tx.with_raw(|t| {
