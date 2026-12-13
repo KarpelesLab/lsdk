@@ -3,6 +3,7 @@ import { ref, reactive, computed, watch } from 'vue'
 import { state, runInApp, log, errorText } from '../../lib/store.js'
 import { jsonRpc, gweiStr } from '../../lib/net.js'
 import { parseUnits } from '../../pkg/lsdk.js'
+import { trackChanges, useTransaction } from '../../lib/transaction.js'
 import AppGate from './AppGate.vue'
 
 const chains = [
@@ -23,8 +24,6 @@ const config = ref(null)
 const chainSel = ref(1)
 const rpc = ref(chains[0].rpc)
 const tx = reactive({ to: '', value: '', token: '', decimals: 18, nonce: '', gas: '21000', maxFee: '', priorityFee: '', gasPrice: '', data: '', legacy: false })
-const signed = ref(null)
-const sent = ref(null)
 const msg = ref('')
 const msgSig = ref(null)
 const typed = reactive({ domain: '', message: '', sig: null })
@@ -34,7 +33,19 @@ const chainId = ref(1)
 watch(chainSel, (id) => {
   const c = chains.find((c) => c.id === Number(id))
   if (c) { rpc.value = c.rpc; chainId.value = c.id }
+}, { flush: 'sync' })
+
+const selection = [path, rpc, chainSel, chainId, () => state.device, () => state.connected]
+const capture = trackChanges(selection, () => {
+  address.value = config.value = balance.value = null
+  Object.assign(tx, { nonce: '', gas: '21000', maxFee: '', priorityFee: '', gasPrice: '' })
 })
+const captureMessage = trackChanges([...selection, msg], () => { msgSig.value = null })
+const captureTyped = trackChanges([...selection, () => typed.domain, () => typed.message], () => { typed.sig = null })
+
+const transaction = useTransaction([...selection, address, tx])
+const { signed, sent, sending } = transaction
+const captureBalance = trackChanges([...selection, address], () => { balance.value = null })
 
 async function guard(fn) {
   error.value = null
@@ -42,23 +53,26 @@ async function guard(fn) {
 }
 
 const getAddress = (display) => guard(async () => {
+  const current = capture()
   const a = await runInApp('Ethereum', display ? 'verify address' : 'get address', (d) => {
+    if (!current()) throw new Error('selection changed')
     if (display) state.prompt = 'Compare the address on the device'
     return d.ethAddress(path.value, display)
   })
+  if (!current()) return
   address.value = a.address
   log('info', `ETH address ${a.address}`)
-  config.value = await runInApp('Ethereum', 'app config', (d) => d.ethConfig()).catch(() => null)
+  const info = await runInApp('Ethereum', 'app config', (d) => d.ethConfig()).catch(() => null)
+  if (current()) config.value = info
 })
 
 const host = computed(() => { try { return new URL(rpc.value).host } catch { return rpc.value } })
 
 const refreshBalance = () => guard(async () => {
   balance.value = null
-  try {
-    const b = await jsonRpc(rpc.value, 'eth_getBalance', [address.value, 'latest'])
-    balance.value = (Number(BigInt(b)) / 1e18).toFixed(6)
-  } catch (e) { balance.value = null; throw e }
+  const current = captureBalance()
+  const b = await jsonRpc(rpc.value, 'eth_getBalance', [address.value, 'latest'])
+  if (current()) balance.value = (Number(BigInt(b)) / 1e18).toFixed(6)
 })
 
 const tokenData = () => {
@@ -71,62 +85,77 @@ const tokenData = () => {
 
 const fill = () => guard(async () => {
   if (!address.value) throw new Error('get the address first')
+  const current = transaction.capture()
   const [nonce, block, tip] = await Promise.all([
     jsonRpc(rpc.value, 'eth_getTransactionCount', [address.value, 'pending']),
     jsonRpc(rpc.value, 'eth_getBlockByNumber', ['latest', false]),
     jsonRpc(rpc.value, 'eth_maxPriorityFeePerGas', []).catch(() => '0x3b9aca00'),
   ])
-  tx.nonce = String(Number(BigInt(nonce)))
+  if (!current()) return
+  const fields = { nonce: String(BigInt(nonce)) }
   const base = BigInt(block.baseFeePerGas || '0x0')
   if (base > 0n && !tx.legacy) {
-    tx.priorityFee = gweiStr(BigInt(tip))
-    tx.maxFee = gweiStr(base * 2n + BigInt(tip))
+    fields.priorityFee = gweiStr(BigInt(tip))
+    fields.maxFee = gweiStr(base * 2n + BigInt(tip))
   } else {
-    tx.legacy = true
-    tx.gasPrice = gweiStr(BigInt(await jsonRpc(rpc.value, 'eth_gasPrice', [])))
+    fields.legacy = true
+    fields.gasPrice = gweiStr(BigInt(await jsonRpc(rpc.value, 'eth_gasPrice', [])))
   }
+  if (!current()) return
   const call = tx.token
     ? { from: address.value, to: tx.token, data: tokenData() }
     : { from: address.value, to: tx.to, value: '0x' + BigInt(parseUnits(tx.value || '0', 18)).toString(16), data: tx.data || '0x' }
   try {
     const g = await jsonRpc(rpc.value, 'eth_estimateGas', [call])
-    tx.gas = String(Math.ceil(Number(BigInt(g)) * 1.2))
+    fields.gas = String((BigInt(g) * 6n + 4n) / 5n)
   } catch (e) { log('warn', `gas estimate: ${errorText(e)}`) }
+  if (!current()) return
+  Object.assign(tx, fields)
   log('info', `nonce ${tx.nonce}, gas ${tx.gas}`)
 })
 
 const sign = () => guard(async () => {
-  signed.value = null
-  sent.value = null
   const input = {
     chainId: Number(chainId.value), nonce: Number(tx.nonce), to: tx.to.trim(), value: tx.value || '0', gas: Number(tx.gas),
-    data: tx.data || undefined, token: tx.token || undefined, decimals: Number(tx.decimals),
+    data: tx.token ? undefined : tx.data || undefined, token: tx.token || undefined, decimals: Number(tx.decimals),
     ...(tx.legacy ? { gasPrice: tx.gasPrice } : { maxFee: tx.maxFee, priorityFee: tx.priorityFee || '0' }),
   }
-  signed.value = await runInApp('Ethereum', 'sign transaction', (d) => {
+  if (![input.chainId, input.nonce, input.gas].every((v) => Number.isSafeInteger(v) && v >= 0)) {
+    throw new Error('invalid chain id, nonce or gas limit')
+  }
+  await transaction.sign({
+    ...input, endpoint: rpc.value, network: chain.value?.name || 'Custom',
+  }, (check) => runInApp('Ethereum', 'sign transaction', (d) => {
+    check()
     state.prompt = 'Review and approve the transaction on the device'
     return d.ethSignTx(path.value, input)
-  })
+  }))
   log('ok', `signed ${signed.value.hash}`)
 })
 
 const broadcast = () => guard(async () => {
-  sent.value = await jsonRpc(rpc.value, 'eth_sendRawTransaction', [signed.value.raw])
-  log('ok', `broadcast ${sent.value}`)
+  const id = await transaction.broadcast((s) => jsonRpc(s.endpoint, 'eth_sendRawTransaction', [s.raw]))
+  if (id) log('ok', `broadcast ${id}`)
 })
 
 const signMsg = () => guard(async () => {
-  msgSig.value = await runInApp('Ethereum', 'sign message', (d) => {
+  const current = captureMessage()
+  const sig = await runInApp('Ethereum', 'sign message', (d) => {
+    if (!current()) throw new Error('message changed')
     state.prompt = 'Review and sign the message on the device'
     return d.ethSignMessage(path.value, msg.value)
   })
+  if (current()) msgSig.value = sig
 })
 
 const signTyped = () => guard(async () => {
-  typed.sig = await runInApp('Ethereum', 'sign typed data', (d) => {
+  const current = captureTyped()
+  const sig = await runInApp('Ethereum', 'sign typed data', (d) => {
+    if (!current()) throw new Error('typed data changed')
     state.prompt = 'Review and sign on the device'
     return d.ethSignTypedHashes(path.value, typed.domain.trim(), typed.message.trim())
   })
+  if (current()) typed.sig = sig
 })
 </script>
 
@@ -178,12 +207,23 @@ const signTyped = () => guard(async () => {
       <div style="margin-top:10px" v-if="!tx.token"><label>Data (hex, optional; contract calls need blind signing or clear signing support)</label><input v-model="tx.data" class="mono" placeholder="0x" /></div>
       <div class="row" style="margin-top:12px">
         <button class="primary" :disabled="!!state.busy || !tx.to || tx.nonce === ''" @click="sign">Sign transaction</button>
-        <button v-if="signed" :disabled="!rpc || !!sent" @click="broadcast">Broadcast via {{ host }}</button>
+        <button v-if="signed" :disabled="!rpc || sending || !!sent" @click="broadcast">Broadcast via {{ host }}</button>
         <a v-if="sent && chain" :href="chain.explorer + sent" target="_blank" rel="noopener">view on explorer</a>
       </div>
       <template v-if="signed">
         <h3>Signed transaction</h3>
-        <dl class="kv"><dt>From</dt><dd>{{ signed.from }}</dd><dt>Hash</dt><dd>{{ signed.hash }}</dd></dl>
+        <dl class="kv">
+          <dt>Network</dt><dd>{{ signed.network }} ({{ signed.chainId }}) · {{ signed.endpoint }}</dd>
+          <dt>From</dt><dd>{{ signed.from }}</dd>
+          <dt>To</dt><dd>{{ signed.to }}</dd>
+          <dt>Amount</dt><dd>{{ signed.value }} {{ signed.token ? 'tokens' : 'native coin' }}</dd>
+          <template v-if="signed.token"><dt>Token</dt><dd>{{ signed.token }} ({{ signed.decimals }} decimals)</dd></template>
+          <template v-if="signed.data"><dt>Data</dt><dd>{{ signed.data }}</dd></template>
+          <dt>Nonce</dt><dd>{{ signed.nonce }}</dd>
+          <dt>Gas limit</dt><dd>{{ signed.gas }}</dd>
+          <dt>Fees</dt><dd>{{ signed.gasPrice ? signed.gasPrice + ' gwei/gas' : 'max ' + signed.maxFee + ' gwei/gas, priority ' + signed.priorityFee + ' gwei/gas' }}</dd>
+          <dt>Hash</dt><dd>{{ signed.hash }}</dd>
+        </dl>
         <div class="out" style="margin-top:8px">{{ signed.raw }}</div>
       </template>
     </div>

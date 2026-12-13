@@ -1,7 +1,8 @@
 <script setup>
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { state, runInApp, log, errorText } from '../../lib/store.js'
 import { jsonRpc } from '../../lib/net.js'
+import { trackChanges, useTransaction } from '../../lib/transaction.js'
 import AppGate from './AppGate.vue'
 
 const clusters = [
@@ -18,12 +19,20 @@ const address = ref(null)
 const balance = ref(null)
 const config = ref(null)
 const tx = reactive({ to: '', amount: '', blockhash: '' })
-const signed = ref(null)
-const sent = ref(null)
 
-function onCluster() {
+watch(cluster, () => {
   rpc.value = clusters.find((c) => c.id === cluster.value).rpc
-}
+}, { flush: 'sync' })
+
+const selection = [path, rpc, cluster, () => state.device, () => state.connected]
+const capture = trackChanges(selection, () => {
+  address.value = config.value = balance.value = null
+  tx.blockhash = ''
+})
+
+const transaction = useTransaction([...selection, address, tx])
+const { signed, sent, sending } = transaction
+const captureBalance = trackChanges([...selection, address], () => { balance.value = null })
 
 async function guard(fn) {
   error.value = null
@@ -31,43 +40,62 @@ async function guard(fn) {
 }
 
 const getAddress = (display) => guard(async () => {
-  address.value = await runInApp('Solana', display ? 'verify address' : 'get address', (d) => {
+  const current = capture()
+  const a = await runInApp('Solana', display ? 'verify address' : 'get address', (d) => {
+    if (!current()) throw new Error('selection changed')
     if (display) state.prompt = 'Compare the address on the device'
     return d.solAddress(path.value, display)
   })
+  if (!current()) return
+  address.value = a
   log('info', `SOL address ${address.value}`)
-  config.value = await runInApp('Solana', 'app config', (d) => d.solConfig()).catch(() => null)
+  const info = await runInApp('Solana', 'app config', (d) => d.solConfig()).catch(() => null)
+  if (current()) config.value = info
 })
 
 const host = computed(() => { try { return new URL(rpc.value).host } catch { return rpc.value } })
 
 const refreshBalance = () => guard(async () => {
   balance.value = null
-  try {
-    const r = await jsonRpc(rpc.value, 'getBalance', [address.value])
-    balance.value = (r.value / 1e9).toFixed(6)
-  } catch (e) { balance.value = null; throw e }
+  const current = captureBalance()
+  const r = await jsonRpc(rpc.value, 'getBalance', [address.value])
+  if (current()) balance.value = (r.value / 1e9).toFixed(6)
 })
 
 const fetchBlockhash = () => guard(async () => {
+  const current = transaction.capture()
   const r = await jsonRpc(rpc.value, 'getLatestBlockhash', [{ commitment: 'finalized' }])
-  tx.blockhash = r.value.blockhash
+  if (current()) tx.blockhash = r.value.blockhash
 })
 
+const fee = ref(null)
+watch(signed, () => { fee.value = null }, { flush: 'sync' })
+
 const sign = () => guard(async () => {
-  signed.value = null
-  sent.value = null
-  signed.value = await runInApp('Solana', 'sign transfer', (d) => {
+  const details = { ...tx, to: tx.to.trim(), network: cluster.value, endpoint: rpc.value }
+  await transaction.sign(details, (check) => runInApp('Solana', 'sign transfer', (d) => {
+    check()
     state.prompt = 'Review and approve the transfer on the device'
-    return d.solTransfer(path.value, tx.to.trim(), tx.amount, tx.blockhash)
-  })
+    return d.solTransfer(path.value, details.to, details.amount, details.blockhash)
+  }))
   log('ok', `signed ${signed.value.signature}`)
 })
 
+// This transfer has one signature. Send just the message to the RPC so a
+// fee lookup never discloses a transaction that could be broadcast.
+const lookupFee = () => guard(async () => {
+  const snapshot = signed.value
+  const raw = atob(snapshot.base64)
+  if (raw.charCodeAt(0) !== 1 || raw.length <= 65) throw new Error('invalid transfer')
+  const result = await jsonRpc(snapshot.endpoint, 'getFeeForMessage', [btoa(raw.slice(65))])
+  if (snapshot !== signed.value) return
+  if (result.value == null) throw new Error('fee unavailable, the blockhash may have expired')
+  fee.value = result.value
+})
+
 const broadcast = () => guard(async () => {
-  sent.value = await jsonRpc(rpc.value, 'sendTransaction', [signed.value.base64, { encoding: 'base64' }])
-  log('ok', `broadcast ${sent.value}`)
-  tx.blockhash = ''
+  const id = await transaction.broadcast((s) => jsonRpc(s.endpoint, 'sendTransaction', [s.base64, { encoding: 'base64' }]))
+  if (id) log('ok', `broadcast ${id}`)
 })
 
 const explorer = (sig) => `https://explorer.solana.com/tx/${sig}${clusters.find((c) => c.id === cluster.value).explorer}`
@@ -82,7 +110,7 @@ const explorer = (sig) => `https://explorer.solana.com/tx/${sig}${clusters.find(
       <h2>Account</h2>
       <div class="grid cols-3">
         <div><label>Derivation path</label><input v-model="path" class="mono" /></div>
-        <div><label>Cluster</label><select v-model="cluster" @change="onCluster"><option v-for="c in clusters" :key="c.id" :value="c.id">{{ c.id }}</option></select></div>
+        <div><label>Cluster</label><select v-model="cluster"><option v-for="c in clusters" :key="c.id" :value="c.id">{{ c.id }}</option></select></div>
         <div><label>RPC URL</label><input v-model="rpc" class="mono" /></div>
       </div>
       <div class="row" style="margin-top:12px">
@@ -107,13 +135,24 @@ const explorer = (sig) => `https://explorer.solana.com/tx/${sig}${clusters.find(
       </div>
       <div class="row" style="margin-top:12px">
         <button class="primary" :disabled="!!state.busy || !tx.to || !tx.amount || !tx.blockhash" @click="sign">Sign transfer</button>
-        <button v-if="signed" :disabled="!!sent" @click="broadcast">Broadcast via {{ host }}</button>
+        <button v-if="signed" :disabled="!rpc || sending || !!sent" @click="broadcast">Broadcast via {{ host }}</button>
         <a v-if="sent" :href="explorer(sent)" target="_blank" rel="noopener">view on explorer</a>
       </div>
       <p class="muted small-text">A blockhash expires after ~60 seconds: broadcast promptly after signing.</p>
       <template v-if="signed">
         <h3>Signed transaction</h3>
-        <dl class="kv"><dt>Signature</dt><dd>{{ signed.signature }}</dd></dl>
+        <dl class="kv">
+          <dt>Cluster</dt><dd>{{ signed.network }} · {{ signed.endpoint }}</dd>
+          <dt>From</dt><dd>{{ signed.from }}</dd>
+          <dt>To</dt><dd>{{ signed.to }}</dd>
+          <dt>Amount</dt><dd>{{ signed.amount }} SOL</dd>
+          <dt>Blockhash</dt><dd>{{ signed.blockhash }}</dd>
+          <dt>Network fee</dt><dd>
+            <span v-if="fee !== null">{{ fee }} lamports</span>
+            <button v-else class="small" @click="lookupFee">Check via {{ host }} (sends unsigned message)</button>
+          </dd>
+          <dt>Signature</dt><dd>{{ signed.signature }}</dd>
+        </dl>
         <div class="out" style="margin-top:8px">{{ signed.base64 }}</div>
       </template>
     </div>

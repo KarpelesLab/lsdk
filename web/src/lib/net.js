@@ -16,8 +16,10 @@ export async function jsonRpc(url, method, params = []) {
 
 export const hexToBig = (h) => BigInt(h)
 export const gweiStr = (wei) => {
-  const s = (Number(wei) / 1e9).toFixed(3)
-  return s.replace(/\.?0+$/, '') || '0'
+  const value = BigInt(wei)
+  if (value < 0n) throw new Error('negative gas price')
+  const frac = String(value % 1000000000n).padStart(9, '0').replace(/0+$/, '')
+  return String(value / 1000000000n) + (frac ? '.' + frac : '')
 }
 
 // Esplora (mempool.space / blockstream) API.
@@ -47,7 +49,10 @@ export function satsToBtc(s) {
 }
 
 export function btcToSats(v) {
-  const [i, f = ''] = String(v).trim().split('.')
-  if (!/^\d*$/.test(i) || !/^\d*$/.test(f) || f.length > 8) throw new Error(`invalid amount ${v}`)
-  return Number(BigInt(i || '0') * 100000000n + BigInt((f + '00000000').slice(0, 8)))
+  const amount = String(v).trim()
+  if (!/^(?:\d+(?:\.\d{0,8})?|\.\d{1,8})$/.test(amount)) throw new Error(`invalid amount ${v}`)
+  const [i, f = ''] = amount.split('.')
+  const sats = Number(BigInt(i || '0') * 100000000n + BigInt(f.padEnd(8, '0')))
+  if (!Number.isSafeInteger(sats)) throw new Error('amount too large')
+  return sats
 }

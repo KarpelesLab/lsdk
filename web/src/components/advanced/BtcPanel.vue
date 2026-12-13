@@ -1,8 +1,9 @@
 <script setup>
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { state, runInApp, log, errorText } from '../../lib/store.js'
 import { Esplora, satsToBtc, btcToSats } from '../../lib/net.js'
 import { btcDeriveAddresses, btcEstimateVsize } from '../../pkg/lsdk.js'
+import { trackChanges, useTransaction } from '../../lib/transaction.js'
 import AppGate from './AppGate.vue'
 
 const networks = [
@@ -29,8 +30,7 @@ const addrs = ref({ receive: [], change: [] })
 const utxos = ref([])
 const scanning = ref(false)
 const send = reactive({ to: '', amount: '', feeRate: '', max: false })
-const result = ref(null)
-const broadcastId = ref(null)
+const scanned = ref(false)
 const message = reactive({ index: 0, text: '', sig: null })
 const psbt = reactive({ input: '', out: null })
 
@@ -40,11 +40,26 @@ const balance = computed(() => utxos.value.reduce((s, u) => s + u.value, 0))
 const coin = computed(() => (net.value.testnet ? 1 : 0))
 const msgPath = computed(() => `m/${kinds.find((k) => k.id === kind.value).purpose}'/${coin.value}'/${accountIdx.value}'/0/${message.index}`)
 
-function onNet() {
-  apiUrl.value = net.value.api
+watch(netId, () => { apiUrl.value = net.value.api }, { flush: 'sync' })
+const selection = [netId, kind, accountIdx, apiUrl, () => state.device, () => state.connected]
+const capture = trackChanges(selection, () => {
   account.value = null
   utxos.value = []
   addrs.value = { receive: [], change: [] }
+  scanning.value = false
+  scanned.value = false
+  send.feeRate = ''
+})
+const transaction = useTransaction([...selection, account, utxos, send])
+const { signed: result, sent: broadcastId, sending } = transaction
+const captureMessage = trackChanges([...selection, msgPath, () => message.text], () => { message.sig = null })
+const capturePsbt = trackChanges([...selection, () => psbt.input], () => { psbt.out = null })
+
+function index() {
+  if (!Number.isInteger(accountIdx.value) || accountIdx.value < 0 || accountIdx.value > 0x7fffffff) {
+    throw new Error('invalid account index')
+  }
+  return accountIdx.value
 }
 
 async function guard(fn) {
@@ -53,7 +68,13 @@ async function guard(fn) {
 }
 
 const loadAccount = () => guard(async () => {
-  account.value = await runInApp(appName.value, 'load account', (d) => d.btcAccount(kind.value, Number(accountIdx.value), net.value.testnet))
+  const current = capture()
+  const loaded = await runInApp(appName.value, 'load account', (d) => {
+    if (!current()) throw new Error('account changed')
+    return d.btcAccount(kind.value, index(), net.value.testnet)
+  })
+  if (!current()) return
+  account.value = loaded
   log('info', `account ${account.value.path}`)
   // Local derivation only: nothing is sent anywhere until "Scan" is clicked.
   addrs.value = {
@@ -65,14 +86,14 @@ const loadAccount = () => guard(async () => {
 })
 
 const apiHost = computed(() => { try { return new URL(apiUrl.value).host } catch { return apiUrl.value } })
-const scanned = ref(false)
 
-async function scanChain(api, change) {
+async function scanChain(api, change, current) {
   const out = []
   let unused = 0
   for (let start = 0; unused < GAP && start < 200; start += GAP) {
     const list = btcDeriveAddresses(account.value.xpub, kind.value, net.value.testnet, change, start, GAP)
     const infos = await Promise.all(list.map((a) => api.addressInfo(a)))
+    if (!current()) return []
     infos.forEach((info, i) => {
       const txs = info.chain_stats.tx_count + info.mempool_stats.tx_count
       const bal = info.chain_stats.funded_txo_sum - info.chain_stats.spent_txo_sum + info.mempool_stats.funded_txo_sum - info.mempool_stats.spent_txo_sum
@@ -84,31 +105,43 @@ async function scanChain(api, change) {
 }
 
 const scan = () => guard(async () => {
+  if (scanning.value || !account.value) return
+  const current = capture()
   scanning.value = true
+  scanned.value = false
+  utxos.value = []
   try {
     const api = new Esplora(apiUrl.value)
-    const [receive, change] = await Promise.all([scanChain(api, 0), scanChain(api, 1)])
-    addrs.value = { receive, change }
+    const [receive, change] = await Promise.all([scanChain(api, 0, current), scanChain(api, 1, current)])
+    if (!current()) return
     const found = []
     for (const [chain, list] of [[0, receive], [1, change]]) {
       for (const a of list.filter((a) => a.txs > 0)) {
+        if (!current()) return
         for (const u of await api.utxos(a.address)) found.push({ ...u, change: chain, index: a.index, address: a.address })
       }
     }
     // Previous transactions (needed by the device for non-taproot inputs),
     // fetched now so that building and signing stays offline.
     if (kind.value !== 'taproot') {
-      for (const u of found) u.prevTx = await api.txHex(u.txid)
+      for (const u of found) {
+        if (!current()) return
+        u.prevTx = await api.txHex(u.txid)
+      }
     }
+    if (!current()) return
+    addrs.value = { receive, change }
     utxos.value = found
     scanned.value = true
     log('info', `${found.length} UTXOs, ${satsToBtc(balance.value)} BTC (via ${apiHost.value})`)
     if (!send.feeRate) {
       const f = await api.fees().catch(() => null)
-      if (f) send.feeRate = String(f.halfHourFee)
+      if (current() && f && !send.feeRate) send.feeRate = String(f.halfHourFee)
     }
+  } catch (e) {
+    if (current()) throw e
   } finally {
-    scanning.value = false
+    if (current()) scanning.value = false
   }
 })
 
@@ -116,10 +149,13 @@ const nextReceive = computed(() => addrs.value.receive.find((a) => a.txs === 0))
 const nextChange = computed(() => addrs.value.change.find((a) => a.txs === 0) ?? { index: 0 })
 
 const verify = (a, change) => guard(async () => {
+  const current = capture()
   const shown = await runInApp(appName.value, 'verify address', (d) => {
+    if (!current()) throw new Error('account changed')
     state.prompt = 'Compare the address on the device'
-    return d.btcAddress(kind.value, Number(accountIdx.value), net.value.testnet, change, a.index, true)
+    return d.btcAddress(kind.value, index(), net.value.testnet, change, a.index, true)
   })
+  if (!current()) return
   if (shown !== a.address) throw new Error(`device returned ${shown}, expected ${a.address}`)
   log('ok', `address ${a.index} verified`)
 })
@@ -148,45 +184,54 @@ function selectCoins(amount, rate, max) {
 }
 
 const build = () => guard(async () => {
-  result.value = null
-  broadcastId.value = null
+  if (!account.value || !scanned.value) throw new Error('scan the account first')
   const rate = Number(send.feeRate)
-  if (!(rate > 0)) throw new Error('set a fee rate')
+  if (!Number.isFinite(rate) || rate <= 0) throw new Error('set a fee rate')
   const sel = selectCoins(send.max ? 0 : btcToSats(send.amount), rate, send.max)
   if (sel.amount < DUST) throw new Error('amount too small')
   const inputs = sel.inputs.map((u) => ({
     txid: u.txid, vout: u.vout, amount: u.value, change: u.change, index: u.index, prevTx: u.prevTx,
   }))
   const req = {
-    kind: kind.value, account: Number(accountIdx.value), testnet: net.value.testnet,
+    kind: kind.value, account: index(), testnet: net.value.testnet,
     utxos: inputs, payments: [{ address: send.to.trim(), amount: sel.amount }],
     changeIndex: sel.change ? nextChange.value.index : undefined, changeAmount: sel.change || undefined,
   }
   log('info', `sending ${satsToBtc(sel.amount)} BTC, fee ${sel.fee} sat, change ${sel.change} sat`)
-  result.value = { ...(await runInApp(appName.value, 'sign transaction', (d) => {
+  await transaction.sign({
+    to: req.payments[0].address, network: net.value.name, endpoint: apiUrl.value,
+    fee: sel.fee, amount: sel.amount, change: sel.change,
+  }, (check) => runInApp(appName.value, 'sign transaction', (d) => {
+    check()
     state.prompt = 'Review the outputs and fee, then approve on the device'
     return d.btcSend(req)
-  })), fee: sel.fee, amount: sel.amount, change: sel.change }
+  }))
   log('ok', `signed ${result.value.txid}`)
 })
 
 const broadcast = () => guard(async () => {
-  broadcastId.value = await new Esplora(apiUrl.value).broadcast(result.value.tx)
-  log('ok', `broadcast ${broadcastId.value}`)
+  const id = await transaction.broadcast((s) => new Esplora(s.endpoint).broadcast(s.tx))
+  if (id) log('ok', `broadcast ${id}`)
 })
 
 const signMessage = () => guard(async () => {
-  message.sig = await runInApp(appName.value, 'sign message', (d) => {
+  const current = captureMessage()
+  const sig = await runInApp(appName.value, 'sign message', (d) => {
+    if (!current()) throw new Error('message changed')
     state.prompt = 'Review and sign the message on the device'
     return d.btcSignMessage(msgPath.value, message.text)
   })
+  if (current()) message.sig = sig
 })
 
 const signPsbt = () => guard(async () => {
-  psbt.out = await runInApp(appName.value, 'sign PSBT', (d) => {
+  const current = capturePsbt()
+  const out = await runInApp(appName.value, 'sign PSBT', (d) => {
+    if (!current()) throw new Error('PSBT changed')
     state.prompt = 'Review and approve on the device'
-    return d.btcSignPsbt(kind.value, Number(accountIdx.value), net.value.testnet, psbt.input)
+    return d.btcSignPsbt(kind.value, index(), net.value.testnet, psbt.input)
   })
+  if (current()) psbt.out = out
 })
 </script>
 
@@ -198,14 +243,14 @@ const signPsbt = () => guard(async () => {
     <div class="panel">
       <h2>Account</h2>
       <div class="grid cols-3">
-        <div><label>Network</label><select v-model="netId" @change="onNet"><option v-for="n in networks" :key="n.id" :value="n.id">{{ n.name }}</option></select></div>
-        <div><label>Address type</label><select v-model="kind" @change="account = null"><option v-for="k in kinds" :key="k.id" :value="k.id">{{ k.name }}</option></select></div>
+        <div><label>Network</label><select v-model="netId"><option v-for="n in networks" :key="n.id" :value="n.id">{{ n.name }}</option></select></div>
+        <div><label>Address type</label><select v-model="kind"><option v-for="k in kinds" :key="k.id" :value="k.id">{{ k.name }}</option></select></div>
         <div><label>Account</label><input v-model.number="accountIdx" type="number" min="0" /></div>
       </div>
       <div style="margin-top:10px"><label>Esplora API (UTXOs, fees, broadcast)</label><input v-model="apiUrl" class="mono" /></div>
       <div class="row" style="margin-top:12px">
         <button class="primary" :disabled="!!state.busy || scanning" @click="loadAccount">Load account</button>
-        <button v-if="account" :disabled="scanning" @click="scan">{{ scanning ? 'Scanning…' : (scanned ? 'Rescan' : 'Scan') + ' via ' + apiHost }}</button>
+        <button v-if="account" :disabled="!!state.busy || scanning" @click="scan">{{ scanning ? 'Scanning…' : (scanned ? 'Rescan' : 'Scan') + ' via ' + apiHost }}</button>
         <span v-if="scanned" class="badge accent">{{ satsToBtc(balance) }} BTC</span>
       </div>
       <p v-if="account && !scanned" class="muted small-text">
@@ -251,12 +296,14 @@ const signPsbt = () => guard(async () => {
         <label class="check"><input type="checkbox" v-model="send.max" /> send everything</label>
         <div class="spacer"></div>
         <button class="primary" :disabled="!!state.busy || !send.to || (!send.amount && !send.max) || !utxos.length" @click="build">Build &amp; sign</button>
-        <button v-if="result" :disabled="!!broadcastId" @click="broadcast">Broadcast via {{ apiHost }}</button>
+        <button v-if="result" :disabled="sending || !!broadcastId" @click="broadcast">Broadcast via {{ apiHost }}</button>
         <a v-if="broadcastId" :href="net.explorer + broadcastId" target="_blank" rel="noopener">view on explorer</a>
       </div>
       <template v-if="result">
         <h3>Signed transaction</h3>
         <dl class="kv">
+          <dt>Network</dt><dd>{{ result.network }} · {{ result.endpoint }}</dd>
+          <dt>To</dt><dd>{{ result.to }}</dd>
           <dt>Txid</dt><dd>{{ result.txid }}</dd>
           <dt>Amount</dt><dd>{{ satsToBtc(result.amount) }} BTC</dd>
           <dt>Fee</dt><dd>{{ result.fee }} sat</dd>
