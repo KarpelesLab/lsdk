@@ -68,7 +68,7 @@ full = ["hid", "manager", "apps", "attestation", "scp", "loader", "recover"]
 ## JS/wasm-bindgen API used by the web UI (wasm32 only)
 wasm = ["webhid", "manager", "apps", "attestation", "scp", "loader", "recover", "serde", "dep:serde-wasm-bindgen"]
 ## Command line tool (`lsdk` binary)
-cli = ["full", "serde", "dep:clap", "tokio/rt", "tokio/macros"]
+cli = ["full", "serde", "dep:clap", "dep:tempfile", "tokio/rt", "tokio/macros"]
 ## Enable serde derives on public data types
 serde = ["dep:serde"]
 
@@ -85,6 +85,7 @@ futures-channel = { version = "0.3.34", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { version = "3.27", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 rsurl = { version = "0.1.22", default-features = false, features = ["purecrypto-tls", "json", "tokio-rt"], optional = true }
 hidapi = { version = "2.6.7", optional = true }

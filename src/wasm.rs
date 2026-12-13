@@ -134,6 +134,29 @@ pub fn recover_generate_config(user: JsValue, backup_name: String) -> JsResult<J
     to_js(&crate::recover::RecoverConfig::generate(user, &backup_name).map_err(js_err)?)
 }
 
+/// Check a Recover configuration without opening a device.
+#[wasm_bindgen(js_name = recoverValidateConfig)]
+pub fn recover_validate_config(conf: JsValue) -> JsResult<()> {
+    from_js::<crate::recover::RecoverConfig>(conf)?
+        .validate()
+        .map_err(js_err)
+}
+
+fn recover_shares(
+    backups: JsValue,
+) -> JsResult<std::collections::BTreeMap<String, crate::recover::ShareBackup>> {
+    let files: Vec<_> = from_js(backups)?;
+    crate::recover::merge_files(files).map_err(js_err)
+}
+
+/// Verify consistency of a restore quorum offline.
+#[wasm_bindgen(js_name = recoverVerify)]
+pub fn recover_verify(conf: JsValue, backups: JsValue) -> JsResult<JsValue> {
+    let conf = from_js(conf)?;
+    let shares = recover_shares(backups)?;
+    to_js(&crate::recover::verify_backup(&conf, &shares).map_err(js_err)?)
+}
+
 /// Generate a CA / root key. Returns `{ privateKey, publicKey }` (hex).
 #[wasm_bindgen(js_name = generateRootKey)]
 pub fn generate_root_key() -> JsResult<JsValue> {
@@ -1349,9 +1372,7 @@ impl HwDevice {
     ) -> JsResult<()> {
         let conf: crate::recover::RecoverConfig = from_js(conf)?;
         let ca = crate::scp::RootKey::from_hex(&ca_key).map_err(js_err)?;
-        let files: Vec<std::collections::BTreeMap<String, crate::recover::ShareBackup>> =
-            from_js(backups)?;
-        let shares = files.into_iter().flatten().collect();
+        let shares = recover_shares(backups)?;
         crate::recover::restore(
             &self.device,
             &ca,
@@ -1375,9 +1396,9 @@ impl HwDevice {
         let conf: crate::recover::RecoverConfig = from_js(conf)?;
         let ca = crate::scp::RootKey::from_hex(&ca_key).map_err(js_err)?;
         let files: Vec<std::collections::BTreeMap<String, serde_json::Value>> = from_js(files)?;
-        let keys = files
+        let keys = crate::recover::merge_files(files)
+            .map_err(js_err)?
             .into_iter()
-            .flatten()
             .map(|(n, v)| (n, v["public_key"].as_str().unwrap_or_default().to_string()))
             .collect();
         crate::recover::delete(

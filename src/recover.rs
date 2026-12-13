@@ -26,7 +26,7 @@
 //! **While a custom CA is installed, app installs from the vendor fail**:
 //! remove the CA once done.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use num_bigint::{BigInt, Sign};
 use purecrypto::cipher::AesSiv;
@@ -121,7 +121,11 @@ mod p384 {
         pub fn on_curve(&self, pt: &Point) -> bool {
             match pt {
                 Point::Infinity => true,
-                Point::Affine(x, y) => self.m(y * y) == self.m(x * x * x + &self.a * x + &self.b),
+                Point::Affine(x, y) => {
+                    x < &self.p
+                        && y < &self.p
+                        && self.m(y * y) == self.m(x * x * x + &self.a * x + &self.b)
+                }
             }
         }
 
@@ -279,7 +283,7 @@ impl RecoverConfig {
         id[6] = (id[6] & 0x0f) | 0x40; // UUID v4
         id[8] = (id[8] & 0x3f) | 0x80;
         let key = || RootKey::generate().map(|k| hex::encode(k.to_bytes()));
-        Ok(Self {
+        let conf = Self {
             user_info: user,
             backup_info: BackupInfo {
                 backup_id: hex::encode(id),
@@ -297,7 +301,51 @@ impl RecoverConfig {
                     })
                 })
                 .collect::<Result<_>>()?,
-        })
+        };
+        conf.validate()?;
+        Ok(conf)
+    }
+
+    /// Check the identity, keys, and provider names before opening a device or
+    /// deriving share filenames. Account for collisions on case-insensitive filesystems.
+    pub fn validate(&self) -> Result<()> {
+        if self.providers.len() != SHARES {
+            return Err(Error::InvalidInput(format!(
+                "the configuration needs {SHARES} providers"
+            )));
+        }
+        // Secure commands carry up to 239 bytes including INS, LV and SIV tag.
+        if self.idv(false)?.len() + 18 > 239 {
+            return Err(Error::InvalidInput("Recover identity too long".into()));
+        }
+        let mut paths = BTreeSet::new();
+        let mut keys = BTreeSet::from([RootKey::from_hex(&self.orchestrator.key)?.to_bytes()]);
+        for p in &self.providers {
+            let name = &p.name;
+            // INS + selector + format + role + 3 LV prefixes + public key + DER signature.
+            if name.is_empty()
+                || name.len() + 7 + 65 + 72 > 239
+                || name.trim() != name
+                || name == "."
+                || name == ".."
+                || name.ends_with('.')
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+            {
+                return Err(Error::InvalidInput("invalid provider name".into()));
+            }
+            let lower = name.to_lowercase();
+            if !paths.insert(format!("delete{lower}")) || !paths.insert(lower) {
+                return Err(Error::InvalidInput(
+                    "duplicate provider or conflicting backup filenames".into(),
+                ));
+            }
+            if !keys.insert(RootKey::from_hex(&p.key)?.to_bytes()) {
+                return Err(Error::InvalidInput("duplicate Recover key".into()));
+            }
+        }
+        Ok(())
     }
 
     fn backup_id(&self) -> Result<Vec<u8>> {
@@ -374,6 +422,91 @@ pub struct ShareBackup {
     pub hash: String,
     pub point: String,
     pub words_number: u8,
+}
+
+/// Merge provider files without silently replacing an earlier entry.
+pub fn merge_files<T>(
+    files: impl IntoIterator<Item = BTreeMap<String, T>>,
+) -> Result<BTreeMap<String, T>> {
+    let mut entries = BTreeMap::new();
+    for file in files {
+        if file.is_empty() {
+            return Err(Error::InvalidInput("empty provider file".into()));
+        }
+        for (name, value) in file {
+            if entries.insert(name, value).is_some() {
+                return Err(Error::InvalidInput(
+                    "duplicate provider in backup files".into(),
+                ));
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Offline verification summary. No share values or keys are included.
+#[derive(Clone, Debug, Serialize)]
+pub struct BackupVerification {
+    pub providers: Vec<String>,
+    pub words: u8,
+}
+
+/// Check consistency of a full set or a restore quorum, without opening a device.
+/// Legacy shares contain no authenticated backup ID. This cannot establish that
+/// the configuration, CA, or expected wallet belongs to this set.
+pub fn verify_backup(
+    conf: &RecoverConfig,
+    shares: &BTreeMap<String, ShareBackup>,
+) -> Result<BackupVerification> {
+    conf.validate()?;
+    if shares.len() < THRESHOLD || shares.len() > SHARES {
+        return Err(Error::InvalidInput(format!(
+            "expected {THRESHOLD} to {SHARES} shares"
+        )));
+    }
+    let mut indices = BTreeSet::new();
+    let mut common = None;
+    for (name, b) in shares {
+        conf.provider(name)?;
+        let dec = |s: &str, len| {
+            if s.len() != 2 * len {
+                return Err(Error::InvalidInput(format!(
+                    "{name}: incorrect field length"
+                )));
+            }
+            hex::decode(s).map_err(|_| Error::InvalidInput(format!("{name}: invalid hex")))
+        };
+        let index = u32::from_le_bytes(dec(&b.index, 4)?.try_into().unwrap());
+        if index == 0 || !indices.insert(index) {
+            return Err(Error::InvalidInput("zero or duplicate share index".into()));
+        }
+        let point = dec(&b.point, 96)?;
+        let commitments = dec(&b.commitments, THRESHOLD * 96)?;
+        if !matches!(b.words_number, 12 | 18 | 24)
+            || sha256(&commitments).as_slice() != dec(&b.hash, 32)?
+        {
+            return Err(Error::InvalidInput(format!(
+                "{name}: invalid word count or commitments hash"
+            )));
+        }
+        let fields = (point, commitments, b.words_number);
+        if common.as_ref().is_some_and(|previous| previous != &fields) {
+            return Err(Error::InvalidInput(
+                "inconsistent point, commitments or word count".into(),
+            ));
+        }
+        let commit = verify_share(&fields.0, &dec(&b.share, 96)?, index, &fields.1)?;
+        if commit != dec(&b.share_commit, 96)? {
+            return Err(Error::InvalidInput(format!(
+                "{name}: incorrect share commitment"
+            )));
+        }
+        common = Some(fields);
+    }
+    Ok(BackupVerification {
+        providers: shares.keys().cloned().collect(),
+        words: common.unwrap().2,
+    })
 }
 
 /// Result of a backup, per provider.
@@ -524,11 +657,9 @@ pub async fn backup<T: Transport>(
     conf: &RecoverConfig,
     on_event: &mut dyn FnMut(RecoverEvent),
 ) -> Result<Vec<ProviderBackup>> {
-    if conf.providers.len() != SHARES {
-        return Err(Error::InvalidInput(format!(
-            "the configuration needs {SHARES} providers"
-        )));
-    }
+    conf.validate()?;
+    let mut seen = BTreeSet::new();
+    let mut common = None;
     let mut s = Session::open(device, ca, conf, on_event).await?;
     let mut out = Vec::new();
     for p in &conf.providers {
@@ -551,6 +682,18 @@ pub async fn backup<T: Transport>(
         if sha256(&commitments)[..] != *commit_hash {
             return Err(Error::App("commitments do not match their hash".into()));
         }
+        let words_number = words.first().copied().unwrap_or(24);
+        let fields = (point.clone(), commitments.clone(), words_number);
+        if !matches!(words_number, 12 | 18 | 24)
+            || index == 0
+            || !seen.insert(index)
+            || commitments.len() != THRESHOLD * 96
+            || common
+                .replace(fields.clone())
+                .is_some_and(|previous| previous != fields)
+        {
+            return Err(Error::InvalidResponse("inconsistent Recover shares".into()));
+        }
         let commit = verify_share(&point, share, index, &commitments)?;
         // Acknowledge the share commitment.
         let mut d = vec![0x04];
@@ -571,7 +714,7 @@ pub async fn backup<T: Transport>(
                 share_commit: hex::encode(&commit),
                 hash: hex::encode(commit_hash),
                 point: hex::encode(&point),
-                words_number: words.first().copied().unwrap_or(24),
+                words_number,
             },
             delete_public_key: hex::encode(delete_key),
         });
@@ -588,11 +731,7 @@ pub async fn restore<T: Transport>(
     shares: &BTreeMap<String, ShareBackup>,
     on_event: &mut dyn FnMut(RecoverEvent),
 ) -> Result<()> {
-    if shares.len() < THRESHOLD {
-        return Err(Error::InvalidInput(format!(
-            "at least {THRESHOLD} shares are needed"
-        )));
-    }
+    verify_backup(conf, shares)?;
     let mut s = Session::open(device, ca, conf, on_event).await?;
     for (name, b) in shares {
         let (name, provider) = conf.provider(name)?;
@@ -604,13 +743,12 @@ pub async fn restore<T: Transport>(
         }
         let dec =
             |h: &str| hex::decode(h).map_err(|e| Error::InvalidInput(format!("backup file: {e}")));
-        let (share, index, commitments, point) = (
+        let (share, index, commitments, commit) = (
             dec(&b.share)?,
             dec(&b.index)?,
             dec(&b.commitments)?,
-            dec(&b.point)?,
+            dec(&b.share_commit)?,
         );
-        let commit = share_commit(&point, &share)?;
         let mut d = vec![0x02];
         d.extend(lv(&commitments));
         s.chan.exchange(INS_VALIDATE_COMMIT, &d).await?;
@@ -648,6 +786,17 @@ pub async fn delete<T: Transport>(
     delete_keys: &BTreeMap<String, String>,
     on_event: &mut dyn FnMut(RecoverEvent),
 ) -> Result<()> {
+    conf.validate()?;
+    if delete_keys.is_empty() {
+        return Err(Error::InvalidInput("a deletion key is required".into()));
+    }
+    for (name, public_key) in delete_keys {
+        conf.provider(name)?;
+        let pk = hex::decode(public_key)
+            .map_err(|_| Error::InvalidInput("invalid delete key".into()))?;
+        purecrypto::ec::Secp256k1EcdsaPublicKey::from_sec1(&pk)
+            .map_err(|_| Error::InvalidInput("invalid delete public key".into()))?;
+    }
     let mut s = Session::open(device, ca, conf, on_event).await?;
     for (name, public_key) in delete_keys {
         let (name, provider) = conf.provider(name)?;
@@ -725,6 +874,86 @@ mod tests {
         let share = [pad(&a0 + &a1 * idx), pad(&b0 + &b1 * idx)].concat();
         assert!(verify_share(&qb, &share, idx, &commitments).is_ok());
         assert!(verify_share(&qb, &share, idx + 1, &commitments).is_err());
+    }
+
+    fn fixture() -> (RecoverConfig, BTreeMap<String, ShareBackup>) {
+        let conf = RecoverConfig::generate(
+            UserInfo {
+                first_name: "Test".into(),
+                last_name: "User".into(),
+                birth: String::new(),
+                city: String::new(),
+            },
+            "example",
+        )
+        .unwrap();
+        // Q = G and both coefficients are G, so the shares are (1 + i, 0).
+        let c = p384::curve();
+        let point = c.encode(&c.g);
+        let commitments = point.repeat(2);
+        let shares = (1..=2u32)
+            .map(|i| {
+                let mut share = [0; 96];
+                share[47] = i as u8 + 1;
+                (
+                    format!("Backup_{i}"),
+                    ShareBackup {
+                        share: hex::encode(share),
+                        index: hex::encode(i.to_le_bytes()),
+                        commitments: hex::encode(&commitments),
+                        share_commit: hex::encode(share_commit(&point, &share).unwrap()),
+                        hash: hex::encode(sha256(&commitments)),
+                        point: hex::encode(&point),
+                        words_number: 24,
+                    },
+                )
+            })
+            .collect();
+        (conf, shares)
+    }
+
+    #[tokio::test]
+    async fn offline_verification_precedes_device_access() {
+        let (conf, shares) = fixture();
+        let verified = verify_backup(&conf, &shares).unwrap();
+        assert_eq!(verified.words, 24);
+        assert_eq!(verified.providers, ["Backup_1", "Backup_2"]);
+        assert!(merge_files([shares.clone(), shares.clone()]).is_err());
+        let ca = RootKey::generate().unwrap();
+        let d = Device::new(crate::transport::mock::MockTransport::new());
+        let modifications: [fn(&mut ShareBackup); 8] = [
+            |s| s.index = "01000000".into(),
+            |s| s.index = "00000000".into(),
+            |s| s.words_number = 18,
+            |s| s.hash = "00".repeat(32),
+            |s| s.point = "00".repeat(96),
+            |s| s.share_commit = "00".repeat(96),
+            |s| s.share = "00".repeat(96),
+            |s| s.commitments.clear(),
+        ];
+        for change in modifications {
+            let mut bad = shares.clone();
+            change(bad.get_mut("Backup_2").unwrap());
+            assert!(restore(&d, &ca, &conf, &bad, &mut |_| {}).await.is_err());
+            assert!(d.transport().sent().is_empty());
+        }
+        let mut unknown = shares.clone();
+        unknown.insert("other".into(), shares["Backup_2"].clone());
+        assert!(verify_backup(&conf, &unknown).is_err());
+        assert!(verify_backup(&conf, &BTreeMap::new()).is_err());
+        for name in [
+            "",
+            "../file",
+            "Backup_1",
+            "deletebackup_1",
+            "dir\\file",
+            "x\n",
+        ] {
+            let mut bad = conf.clone();
+            bad.providers[1].name = name.into();
+            assert!(backup(&d, &ca, &bad, &mut |_| {}).await.is_err());
+            assert!(d.transport().sent().is_empty());
+        }
     }
 
     #[test]

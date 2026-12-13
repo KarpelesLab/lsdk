@@ -1,5 +1,8 @@
 //! `lsdk` command line tool.
 
+#[path = "lsdk/recover_files.rs"]
+mod recover_files;
+
 use std::io::Write;
 use std::time::Duration;
 
@@ -378,9 +381,16 @@ enum RecoverCmd {
         /// CA private key file (default: the lsdk CA key).
         #[arg(long)]
         ca: Option<std::path::PathBuf>,
-        /// Output directory.
-        #[arg(short, long, default_value = ".")]
+        /// New directory to publish as a complete, private backup set.
+        #[arg(short, long, default_value = "shares")]
         output: std::path::PathBuf,
+    },
+    /// Verify share consistency offline, without a CA or a connected device.
+    Verify {
+        #[arg(short, long, default_value = "conf.json")]
+        config: std::path::PathBuf,
+        #[arg(required = true, num_args = 2..=3)]
+        backups: Vec<std::path::PathBuf>,
     },
     /// Restore the seed from 2 or 3 Backup_N.json files (device onboarding: restore from backup).
     Restore {
@@ -2320,11 +2330,7 @@ async fn run(cli: Cli) -> Result<()> {
                         },
                         name,
                     )?;
-                    std::fs::write(
-                        output,
-                        serde_json::to_string_pretty(&conf).unwrap_or_default(),
-                    )
-                    .map_err(|e| Error::App(format!("{}: {e}", output.display())))?;
+                    recover_files::save_config(output, &conf)?;
                     println!(
                         "configuration written to {} (keep it secret: it holds the provider keys)",
                         output.display()
@@ -2332,41 +2338,37 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 RecoverCmd::Backup { config, ca, output } => {
                     let conf = load_conf(config)?;
+                    let pending = recover_files::Output::prepare(output, &conf)?;
                     let ca = read_key(&ca.clone().unwrap_or_else(default_ca_path))?;
                     let d = open(&cli)?;
                     let backups = recover::backup(&d, &ca, &conf, &mut events)
                         .await
                         .map_err(hint)?;
-                    std::fs::create_dir_all(output).map_err(|e| Error::App(e.to_string()))?;
-                    for b in &backups {
-                        let write = |file: String, v: serde_json::Value| {
-                            let p = output.join(file);
-                            std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default())
-                                .map_err(|e| Error::App(format!("{}: {e}", p.display())))
-                        };
-                        write(format!("{}.json", b.provider), b.backup_json())?;
-                        write(format!("Delete{}.json", b.provider), b.delete_json())?;
-                    }
+                    pending.publish(&backups)?;
                     println!(
                         "{} shares written to {} (encrypt them before storing them)",
                         backups.len(),
                         output.display()
                     );
                 }
-                RecoverCmd::Restore {
-                    config,
-                    ca,
-                    backups,
+                RecoverCmd::Verify { config, backups }
+                | RecoverCmd::Restore {
+                    config, backups, ..
                 } => {
                     let conf = load_conf(config)?;
-                    let ca = read_key(&ca.clone().unwrap_or_else(default_ca_path))?;
-                    let mut shares = std::collections::BTreeMap::new();
-                    for p in backups {
-                        let v: std::collections::BTreeMap<String, recover::ShareBackup> =
+                    let files = backups
+                        .iter()
+                        .map(|p| {
                             serde_json::from_value(read_json(p)?)
-                                .map_err(|e| Error::InvalidInput(e.to_string()))?;
-                        shares.extend(v);
-                    }
+                                .map_err(|e| Error::InvalidInput(format!("{}: {e}", p.display())))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let shares = recover::merge_files(files)?;
+                    let RecoverCmd::Restore { ca, .. } = cmd else {
+                        print(&recover::verify_backup(&conf, &shares)?);
+                        return Ok(());
+                    };
+                    let ca = read_key(&ca.clone().unwrap_or_else(default_ca_path))?;
                     let d = open(&cli)?;
                     recover::restore(&d, &ca, &conf, &shares, &mut events)
                         .await
@@ -2383,7 +2385,11 @@ async fn run(cli: Cli) -> Result<()> {
                                 .map_err(|e| Error::InvalidInput(e.to_string()))?;
                         for (name, entry) in v {
                             let pk = entry["public_key"].as_str().unwrap_or_default().to_string();
-                            keys.insert(name, pk);
+                            if keys.insert(name, pk).is_some() {
+                                return Err(Error::InvalidInput(
+                                    "duplicate provider in delete files".into(),
+                                ));
+                            }
                         }
                     }
                     let d = open(&cli)?;
