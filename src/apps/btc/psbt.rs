@@ -5,7 +5,7 @@
 use outscript::btctx::{BtcTx, BtcTxInput};
 use outscript::psbt::Psbt;
 
-use super::bip32::Xpub;
+use super::bip32::{Xpub, hash160};
 use super::varint;
 use super::wallet::AddressType;
 use crate::error::{Error, Result};
@@ -267,6 +267,11 @@ pub fn derive_script(
     change: u32,
     index: u32,
 ) -> Result<(Vec<u8>, String, [u8; 33])> {
+    if change > 1 {
+        return Err(Error::InvalidInput(
+            "expected receive (0) or change (1)".into(),
+        ));
+    }
     let child = xpub.derive_path(&[change, index])?;
     let pk = outscript::crypto::secp256k1::SecpPublicKey::from_sec1(&child.public_key)
         .map_err(|_| Error::App("bad derived key".into()))?;
@@ -287,22 +292,50 @@ fn derivation_value(fpr: [u8; 4], path: &[u32]) -> Vec<u8> {
     v
 }
 
+// P2SH-P2WPKH spends reveal the inner witness program as their redeem script.
+fn nested_redeem(pk: &[u8; 33]) -> [u8; 22] {
+    let mut program = [0; 22];
+    program[1] = 20;
+    program[2..].copy_from_slice(&hash160(pk));
+    program
+}
+
 /// Build an unsigned PSBT (v0) with the UTXO and BIP-32 information the app needs.
+///
+/// Supplied previous transactions must match the outpoint, amount and derived
+/// script. For witness-only inputs, verify amounts with a trusted source.
 pub fn build_psbt(req: &SpendRequest<'_>) -> Result<Vec<u8>> {
     if req.utxos.is_empty() {
         return Err(Error::InvalidInput("no inputs".into()));
+    }
+    if req.payments.is_empty() && req.change.is_none() {
+        return Err(Error::InvalidInput("no outputs".into()));
+    }
+    let input: u128 = req.utxos.iter().map(|u| u128::from(u.amount)).sum();
+    let output = req
+        .payments
+        .iter()
+        .map(|p| u128::from(p.amount))
+        .sum::<u128>()
+        + u128::from(req.change.map_or(0, |(_, amount)| amount));
+    if input > 21_000_000 * 100_000_000 || output > input {
+        return Err(Error::InvalidInput("invalid input or output total".into()));
     }
     let mut tx = BtcTx {
         version: 2,
         ..Default::default()
     };
     let sequence = if req.rbf { 0xffff_fffd } else { 0xffff_ffff };
+    let mut outpoints = std::collections::HashSet::new();
     for u in req.utxos {
         let raw = hex::decode(&u.txid)
             .map_err(|_| Error::InvalidInput(format!("bad txid {}", u.txid)))?;
         let txid: [u8; 32] = raw
             .try_into()
             .map_err(|_| Error::InvalidInput(format!("bad txid {}", u.txid)))?;
+        if !outpoints.insert((txid, u.vout)) {
+            return Err(Error::InvalidInput("duplicate input".into()));
+        }
         tx.inputs.push(BtcTxInput {
             txid,
             vout: u.vout,
@@ -316,9 +349,7 @@ pub fn build_psbt(req: &SpendRequest<'_>) -> Result<Vec<u8>> {
     }
     let change_out = match req.change {
         Some((index, amount)) => {
-            let (script, addr, pk) =
-                derive_script(req.account_xpub, req.kind, req.testnet, 1, index)?;
-            let _ = script;
+            let (_, addr, pk) = derive_script(req.account_xpub, req.kind, req.testnet, 1, index)?;
             tx.add_net_output(network(req.testnet), &addr, amount)
                 .map_err(|e| Error::App(format!("{e:?}")))?;
             Some((tx.outputs.len() - 1, index, pk))
@@ -332,25 +363,37 @@ pub fn build_psbt(req: &SpendRequest<'_>) -> Result<Vec<u8>> {
             derive_script(req.account_xpub, req.kind, req.testnet, u.change, u.index)?;
         let mut path = req.account_path.to_vec();
         path.extend_from_slice(&[u.change, u.index]);
-        let p = Psbt::parse(&psbt).map_err(ps_err)?;
-        psbt = if req.kind == AddressType::Legacy {
-            let prev = u.prev_tx.as_deref().ok_or_else(|| {
-                Error::InvalidInput("legacy inputs need the previous transaction".into())
-            })?;
-            let prev =
-                hex::decode(prev).map_err(|_| Error::InvalidInput("bad prev tx hex".into()))?;
-            p.set_input_record_to_vec(i, &[0x00], &prev)
-                .map_err(ps_err)?
-        } else {
-            p.set_witness_utxo_to_vec(i, u.amount, &script)
-                .map_err(ps_err)?
-        };
-        if let (false, false, Some(prev)) = (req.kind == AddressType::Legacy, is_tap, &u.prev_tx) {
+        if let Some(prev) = &u.prev_tx {
             let prev =
                 hex::decode(prev).map_err(|_| Error::InvalidInput("bad prev tx hex".into()))?;
             psbt = Psbt::parse(&psbt)
                 .map_err(ps_err)?
                 .set_input_record_to_vec(i, &[0x00], &prev)
+                .map_err(ps_err)?;
+            let spent = Psbt::parse(&psbt)
+                .map_err(ps_err)?
+                .utxo(i)
+                .map_err(ps_err)?;
+            if spent.amount != u.amount || spent.script != script {
+                return Err(Error::InvalidInput(format!(
+                    "input {i} does not match previous output"
+                )));
+            }
+        } else if req.kind == AddressType::Legacy {
+            return Err(Error::InvalidInput(
+                "legacy inputs need the previous transaction".into(),
+            ));
+        }
+        if req.kind != AddressType::Legacy {
+            psbt = Psbt::parse(&psbt)
+                .map_err(ps_err)?
+                .set_witness_utxo_to_vec(i, u.amount, &script)
+                .map_err(ps_err)?;
+        }
+        if req.kind == AddressType::NestedSegwit {
+            psbt = Psbt::parse(&psbt)
+                .map_err(ps_err)?
+                .set_input_record_to_vec(i, &[0x04], &nested_redeem(&pk))
                 .map_err(ps_err)?;
         }
         let p = Psbt::parse(&psbt).map_err(ps_err)?;
@@ -372,6 +415,12 @@ pub fn build_psbt(req: &SpendRequest<'_>) -> Result<Vec<u8>> {
     if let Some((out_idx, index, pk)) = change_out {
         let mut path = req.account_path.to_vec();
         path.extend_from_slice(&[1, index]);
+        if req.kind == AddressType::NestedSegwit {
+            psbt = Psbt::parse(&psbt)
+                .map_err(ps_err)?
+                .set_output_record_to_vec(out_idx, &[0x00], &nested_redeem(&pk))
+                .map_err(ps_err)?;
+        }
         let p = Psbt::parse(&psbt).map_err(ps_err)?;
         psbt = if is_tap {
             let mut key = vec![0x07];
@@ -414,35 +463,51 @@ pub fn estimate_vsize(kind: AddressType, n_inputs: usize, n_outputs: usize) -> u
 mod tests {
     use super::*;
 
-    const XPUB: &str = "xpub6ASuArnXKPbfEwhqN6e3mwBcDTgzisQN1wXN9BJcM47sSikHjJf3UFHKkNAWbWMiGj7Wf5uMash7SyYq527Hqck2AxYysAA7xmALppuCkwQ";
+    // Synthetic account (private key [1; 32], chain code [22; 32]) and its
+    // private child at /0/3. No wallet or hardware is needed for these tests.
+    const XPUB: &str = "xpub6BemYiVNp19ZzMN2SN53miALayRQtTvr24SRp6vHknxVZyV56nT9pcSoBVQ7KZ3jvo6wT4b9jxpuKeNCKLQsDn8jbJyZdUc6sioHdPpCFqD";
+    const CHILD: [u8; 32] = [
+        229, 222, 243, 134, 149, 179, 130, 183, 255, 232, 82, 98, 186, 79, 110, 195, 184, 102, 12,
+        171, 31, 198, 44, 86, 224, 43, 253, 90, 174, 16, 101, 85,
+    ];
 
     #[test]
-    fn build_and_convert() {
+    fn build_sign_and_finalize() {
+        use outscript::{btcscript, crypto::secp256k1::SecpPrivateKey};
+        let sk = SecpPrivateKey::from_bytes(&CHILD).unwrap();
         let xpub = Xpub::parse(XPUB).unwrap();
         for kind in [
+            AddressType::Legacy,
             AddressType::NativeSegwit,
             AddressType::Taproot,
             AddressType::NestedSegwit,
         ] {
             let (_, dest, _) = derive_script(&xpub, kind, false, 0, 7).unwrap();
+            let (_, origin, _) = derive_script(&xpub, kind, false, 0, 3).unwrap();
+            let mut prev = BtcTx {
+                version: 2,
+                inputs: vec![BtcTxInput::default()],
+                ..Default::default()
+            };
+            prev.add_net_output("bitcoin", &origin, 50_000).unwrap();
             let utxos = [Utxo {
-                txid: "11".repeat(32),
-                vout: 1,
+                txid: hex::encode(prev.hash()),
+                vout: 0,
                 amount: 50_000,
                 change: 0,
                 index: 3,
-                prev_tx: None,
+                prev_tx: (kind != AddressType::Taproot).then(|| hex::encode(prev.bytes())),
             }];
             let payments = [Payment {
                 address: dest,
                 amount: 20_000,
             }];
-            let path = [84 | 0x8000_0000, 0x8000_0000, 0x8000_0000];
+            let path = kind.account_path(false, 0);
             let req = SpendRequest {
                 kind,
                 testnet: false,
                 master_fingerprint: [1, 2, 3, 4],
-                account_path: &path,
+                account_path: path.components(),
                 account_xpub: &xpub,
                 utxos: &utxos,
                 payments: &payments,
@@ -453,27 +518,64 @@ mod tests {
             let maps = v2_maps(&psbt).unwrap();
             assert_eq!(maps.inputs.len(), 1);
             assert_eq!(maps.outputs.len(), 2);
-            assert!(
-                maps.global
-                    .iter()
-                    .any(|(k, v)| k == &[0xfb] && v == &2u32.to_le_bytes())
-            );
             let txid = maps.inputs[0].iter().find(|(k, _)| k == &[0x0e]).unwrap();
-            assert_eq!(txid.1, vec![0x11; 32]);
-            // witness utxo + derivation present
-            assert!(maps.inputs[0].iter().any(|(k, _)| k == &[0x01]));
-            let der = if kind == AddressType::Taproot {
-                0x16
-            } else {
-                0x06
-            };
-            assert!(maps.inputs[0].iter().any(|(k, _)| k[0] == der));
-            assert!(maps.outputs[1].iter().any(|(k, _)| k[0]
-                == if kind == AddressType::Taproot {
-                    0x07
-                } else {
-                    0x02
-                }));
+            let mut expected = prev.hash();
+            expected.reverse();
+            assert_eq!(txid.1, expected);
+            let tap = kind == AddressType::Taproot;
+            assert!(
+                maps.inputs[0]
+                    .iter()
+                    .any(|(k, _)| k[0] == if tap { 0x16 } else { 0x06 })
+            );
+            assert!(
+                maps.outputs[1]
+                    .iter()
+                    .any(|(k, _)| k[0] == if tap { 0x07 } else { 0x02 })
+            );
+            let unsigned = Psbt::parse(&psbt).unwrap();
+            if kind == AddressType::NestedSegwit {
+                let (redeem, _, _) =
+                    derive_script(&xpub, AddressType::NativeSegwit, false, 1, 0).unwrap();
+                assert_eq!(
+                    unsigned.output(1).unwrap().map().get_type(0),
+                    Some(redeem.as_slice())
+                );
+            }
+            let signed = unsigned.sign_input_to_vec(0, &sk).unwrap();
+            let raw = finalize_and_extract(&signed).unwrap();
+            let tx = BtcTx::from_bytes(&raw).unwrap();
+            let spent = unsigned.utxo(0).unwrap();
+            tx.with_raw(|t| {
+                btcscript::verify_tx(t, &[spent], btcscript::STANDARD_SCRIPT_VERIFY_FLAGS)
+            })
+            .unwrap();
+
+            let mut altered = utxos.clone();
+            altered[0].amount += 1;
+            if !tap {
+                assert!(
+                    build_psbt(&SpendRequest {
+                        utxos: &altered,
+                        ..req.clone()
+                    })
+                    .is_err()
+                );
+            }
+            assert!(
+                build_psbt(&SpendRequest {
+                    change: Some((0, 31_000)),
+                    ..req.clone()
+                })
+                .is_err()
+            );
+            assert!(
+                build_psbt(&SpendRequest {
+                    utxos: &[utxos[0].clone(), utxos[0].clone()],
+                    ..req
+                })
+                .is_err()
+            );
         }
     }
 
