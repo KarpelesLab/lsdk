@@ -7,7 +7,7 @@ import { state, finishBootloaderUpdate, errorText, connect, cancel, ENTER_BOOTLO
 const running = ref(false)
 const done = ref(false)
 // The device restarted in bootloader mode again: its OS cannot start.
-const stuck = ref(false)
+const stuck = computed(() => state.bootloaderStuck)
 const error = ref(null)
 
 const v = computed(() => state.info?.version)
@@ -16,7 +16,6 @@ const inBootloader = computed(() => state.connected && v.value?.isBootloader)
 const handledElsewhere = computed(() => state.fwPlan || state.fwPhase)
 watch(() => state.session, () => {
   done.value = false
-  stuck.value = false
   error.value = null
 })
 const visible = computed(
@@ -35,7 +34,6 @@ async function repair(force = false) {
   running.value = true
   try {
     const r = await finishBootloaderUpdate({ force })
-    stuck.value = r === 'stuck'
     done.value = r === 'running'
   } catch (e) {
     error.value = errorText(e)
@@ -52,7 +50,6 @@ async function pick() {
 function close() {
   if (running.value) return
   done.value = false
-  stuck.value = false
   error.value = null
   if (inBootloader.value) state.bootloaderDismissed = true
 }

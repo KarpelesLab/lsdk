@@ -38,9 +38,11 @@ const installLang = () => guard(async () => {
 async function installFile(e) {
   const f = e.target.files?.[0]
   if (!f) return
-  const script = await f.text()
+  const session = state.session
   e.target.value = ''
   await guard(async () => {
+    const script = await f.text()
+    if (state.session !== session) throw new Error('device changed, select the file again')
     await run(`install ${f.name}`, (d) => {
       state.prompt = 'Confirm the language change on the device if asked'
       return d.installLanguageScript(script, (i, n) => { state.progress = i / n })

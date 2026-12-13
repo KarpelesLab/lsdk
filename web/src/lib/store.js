@@ -29,6 +29,7 @@ export const state = reactive({
   fwVerified: null,
   // Hide the bootloader modal until the device reconnects.
   bootloaderDismissed: false,
+  bootloaderStuck: false,
 })
 
 let seq = 0
@@ -54,7 +55,7 @@ function detached(dev) {
   state.connected = false
   state.info = null
   state.session++
-  state.bootloaderDismissed = false
+  state.bootloaderDismissed = state.bootloaderStuck = false
   if (!state.fwPhase) state.fwResult = null
   log('warn', 'device disconnected')
 }
@@ -94,12 +95,13 @@ export async function boot() {
 }
 
 export async function connect() {
-  if (state.picking || state.connected || state.busy) throw new Error('connection already in use')
+  if (state.picking || state.connected || state.busy || state.probing) throw new Error('connection already in use')
   const ticket = ++selection
   state.picking = true
   try {
     const dev = await HwDevice.request()
-    if (ticket !== selection || (state.hw1Pending && !dev.isLegacy) || (state.fwPhase && dev.isLegacy)) {
+    const resuming = state.hw1Pending || state.fwPhase || state.waiting
+    if (ticket !== selection || (resuming && dev.isLegacy !== state.device.isLegacy)) {
       await dev.close().catch(() => {})
       dev.free()
       throw new Error('select the same device to continue')
@@ -116,13 +118,14 @@ function checkCancelled(token) {
   if (token !== cancellation) throw Object.assign(new Error('cancelled'), { kind: 'Cancelled' })
 }
 
-export async function reconnect({ timeout = 30000, quiet = false, exclude = null } = {}) {
+export async function reconnect({ timeout = 30000, quiet = false, exclude = null, settleMs = 0 } = {}) {
   if (state.reconnecting) throw new Error('already reconnecting')
   const token = cancellation
   const previous = state.device?.hidDevice
   const until = Date.now() + timeout
   state.reconnecting = true
   try {
+    if (settleMs) await sleep(settleMs)
     do {
       checkCancelled(token)
       const cur = state.device
@@ -131,7 +134,11 @@ export async function reconnect({ timeout = 30000, quiet = false, exclude = null
         const ticket = selection
         const dev = await (previous ? HwDevice.reconnectSame(previous) : HwDevice.reconnect()).catch(() => null)
         if (dev) {
-          if (ticket === selection && token === cancellation) return await attach(dev, quiet)
+          if (ticket === selection && token === cancellation) {
+            await attach(dev, quiet)
+            checkCancelled(token)
+            return dev
+          }
           // A user selection superseded the automatic connection. They may
           // share an HIDDevice, so only detach our listeners in that case.
           if (token !== cancellation) await dev.close().catch(() => {})
@@ -217,14 +224,16 @@ export async function run(label, fn, { retryOnDisconnect = false, allowReboot = 
   const token = cancellation
   const cancelled = new Promise((_, reject) => {
     cancelRun = () => {
-      detached(d)
-      d.close().catch(() => {})
+      const active = state.device
+      detached(active)
+      active.close().catch(() => {})
       reject(Object.assign(new Error('cancelled'), { kind: 'Cancelled' }))
     }
   })
   try {
     for (let attempt = 0; ; attempt++) {
       try {
+        checkCancelled(token)
         const value = await Promise.race([fn(d), cancelled])
         checkCancelled(token)
         if (!allowReboot && (!state.connected || d.disconnected || d !== state.device)) {
@@ -287,7 +296,7 @@ export async function openApp(name) {
   }, { retryOnDisconnect: false }).catch((e) => {
     if (e?.kind !== 'Disconnected') throw e
   })
-  await reconnect()
+  await reconnect({ settleMs: 300 })
   await refreshInfo()
   if (state.info?.app?.name !== name) throw new Error(`could not verify that ${name} opened`)
   log('info', `${name} is open`)
@@ -297,7 +306,7 @@ export async function quitApp() {
   await run('quit app', (d) => d.quitApp(), { retryOnDisconnect: false }).catch((e) => {
     if (e?.kind !== 'Disconnected') throw e
   })
-  await reconnect()
+  await reconnect({ settleMs: 300 })
   await refreshInfo()
   if (!isDashboard(state.info?.app?.name)) throw new Error('could not verify the dashboard')
 }
@@ -306,9 +315,12 @@ export const isDashboard = (name) => name === 'BOLOS' || name === 'OLOS\u0000'
 
 // Make sure a given app is running (opening it if on the dashboard).
 export async function ensureApp(name) {
+  const session = state.session
   const cur = await run('check app', (d) => d.appAndVersion(), { retryOnDisconnect: true })
+  if (session !== state.session) throw new Error('the device reconnected, check the app again')
   if (cur.name === name) return
   if (!isDashboard(cur.name)) await quitApp()
+  if (session !== state.session) throw new Error('the device reconnected, select the app again')
   await openApp(name)
 }
 
@@ -396,8 +408,9 @@ function observedVersion(plan) {
   }
   if (plan) {
     const target = v.isBootloader ? v.seTargetId : v.targetId
-    if ((target != null && target !== plan.targetId) ||
-        (plan.model && state.info.model && state.info.model !== plan.model)) {
+    const differentTarget = (!v.isBootloader || target != null) && target !== plan.targetId
+    const differentModel = plan.model && state.info.model && state.info.model !== plan.model
+    if (differentTarget || differentModel) {
       throw new Error('the connected hardware does not match the firmware plan')
     }
     if ((v.isOsu || v.seVersion?.includes('-osu')) && v.seVersion !== plan.update.osu.name && v.seVersion !== plan.update.osu.name.replace(/-hidden$/, '')) {
@@ -408,7 +421,7 @@ function observedVersion(plan) {
   return v
 }
 
-function mcuReady(u, v) {
+export function mcuReady(u, v) {
   return !u.shouldFlashMcu || (v.mcuSephVersion && u.acceptedMcus?.includes(v.mcuSephVersion))
 }
 
@@ -432,14 +445,22 @@ export function verifyFirmware(plan) {
 // Each HSM session may report a reboot only at the final transfer APDU.
 // An exception is an interruption, never permission to advance the plan.
 async function flashWhileBootloader(plan) {
-  for (let count = 0; observedVersion(plan).isBootloader; count++) {
-    if (count >= 6) throw new Error('still in bootloader mode after six flashes')
+  const visited = new Set()
+  let flashedMcu = false
+  while (observedVersion(plan).isBootloader) {
+    const version = state.info.version.mcuBootloaderVersion
+    if (plan && !plan.update.shouldFlashMcu) throw new Error('an MCU flash was not part of this plan')
+    if (flashedMcu || visited.has(version) || visited.size >= 6) {
+      throw new Error('bootloader state did not advance, stopped before repeating a flash')
+    }
+    visited.add(version)
     state.fwPhase = 'mcu'
     const kind = await run('flash MCU', (d) => {
       state.prompt = 'Allow the secure connection on the device if asked'
       return plan ? d.flashMcu(plan.update, hsmEvent) : d.repairMcu(hsmEvent)
     }, { allowReboot: true })
     if (!kind) throw new Error('no MCU flash performed')
+    flashedMcu = kind === 'mcu'
     log('info', `${kind} sent, waiting for restart`)
     await waitDevice()
   }
@@ -456,7 +477,9 @@ export async function finishFirmwareUpdate(plan) {
     if (!observedVersion(plan).isBootloader) throw new Error('the device did not enter bootloader mode')
     await flashWhileBootloader(plan)
   }
-  if (observedVersion(plan).isOsu && needsFinalInstall(u)) {
+  const current = observedVersion(plan)
+  if (current.isOsu && needsFinalInstall(u)) {
+    if (!mcuReady(u, current)) throw new Error('cannot verify the MCU version before the final installation')
     state.fwPhase = 'final'
     await run(`install firmware ${u.final.name}`, (d) => {
       state.prompt = 'Allow the secure connection on the device if asked'
@@ -467,7 +490,7 @@ export async function finishFirmwareUpdate(plan) {
   verifyFirmware(plan)
 }
 
-export async function startFirmwareUpdate() {
+export async function startFirmwareUpdate({ verifyOnly = false } = {}) {
   const plan = state.fwPlan
   if (!plan || state.fwPhase) throw new Error('no idle firmware plan')
   state.fwPhase = 'checking'
@@ -475,6 +498,7 @@ export async function startFirmwareUpdate() {
   try {
     await run('verify firmware context', refreshInfo)
     const v = observedVersion(plan)
+    if (verifyOnly) return verifyFirmware(plan)
     if (!v.isOsu && !v.isBootloader) {
       if (plan.started) return await finishFirmwareUpdate(plan)
       if (state.session !== plan.session || v.seVersion !== plan.from) {
@@ -493,6 +517,7 @@ export async function startFirmwareUpdate() {
     plan.started = true
     await finishFirmwareUpdate(plan)
   } catch (e) {
+    if (e?.kind === 'UserRefused' && state.fwPhase === 'osu') plan.started = false
     state.fwError = errorText(e)
     log('warn', `firmware update unverified: ${state.fwError}`)
     throw e
@@ -508,10 +533,16 @@ export async function finishBootloaderUpdate({ force = false } = {}) {
   if (state.fwPlan) throw new Error('review or discard the pending plan on the Firmware tab')
   try {
     if (force) {
+      if (!state.bootloaderStuck || !state.info?.version?.isBootloader) {
+        throw new Error('restart the device first to check whether it can start normally')
+      }
       await flashWhileBootloader(null)
     } else {
       await waitDevice('restartOs', 15 * 60000, { goneTimeout: 15 * 60000 })
-      if (observedVersion(null).isBootloader) return 'stuck'
+      if (observedVersion(null).isBootloader) {
+        state.bootloaderStuck = true
+        return
+      }
     }
     if (observedVersion(null).isOsu) {
       throw new Error('OS updater detected, check for updates on the Firmware tab to continue')

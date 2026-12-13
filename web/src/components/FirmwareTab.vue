@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { state, run, log, errorText, finishBootloaderUpdate, startFirmwareUpdate, rememberPlan, discardPlan, needsFinalInstall, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
+import { state, run, log, errorText, finishBootloaderUpdate, startFirmwareUpdate, rememberPlan, discardPlan, needsFinalInstall, mcuReady, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
 import { renderMarkdown } from '../lib/markdown.js'
 
 const error = ref(null)
@@ -11,10 +11,13 @@ const v = computed(() => state.info?.version)
 const needsFinal = computed(() => needsFinalInstall(update.value))
 const notesHtml = computed(() => renderMarkdown(update.value?.osu?.notes))
 const disabled = computed(() => !state.connected || state.busy || state.probing || phase.value)
-const action = computed(() => {
-  if (!state.fwPlan?.started) return 'Update firmware'
-  return v.value?.isOsu || v.value?.isBootloader ? 'Resume update' : 'Verify result'
+const verifyOnly = computed(() => {
+  const version = v.value
+  if (!state.fwPlan?.started || version?.isOsu || version?.isBootloader) return false
+  const target = update.value.final
+  return !version || ![target.name, target.version].includes(version.seVersion) || mcuReady(update.value, version)
 })
+const action = computed(() => verifyOnly.value ? 'Verify result' : state.fwPlan?.started ? 'Resume update' : 'Update firmware')
 
 async function guard(fn) {
   error.value = null
@@ -33,14 +36,14 @@ const check = () => guard(async () => {
 
 const start = () => guard(async () => {
   const u = update.value
-  if (action.value !== 'Verify result' &&
+  if (!verifyOnly.value &&
       !confirm(`${action.value} to ${u.final.name} on the same device? Keep it plugged in until instructed and have your recovery phrase ready.`)) return
-  await startFirmwareUpdate()
+  await startFirmwareUpdate({ verifyOnly: verifyOnly.value })
 })
 
-const stuck = ref(false)
+const stuck = computed(() => state.bootloaderStuck)
 const finish = (force = false) => guard(async () => {
-  stuck.value = (await finishBootloaderUpdate({ force })) === 'stuck'
+  await finishBootloaderUpdate({ force })
 })
 </script>
 

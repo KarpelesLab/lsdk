@@ -25,13 +25,15 @@ async function open() {
 async function installAndOpen() {
   error.value = null
   try {
-    await run(`install ${props.app}`, (d) => d.installApp(props.app, (ev) => {
+    const app = props.app
+    const session = state.session
+    await run(`install ${app}`, (d) => d.installApp(app, (ev) => {
       if (ev.type === 'opened') log('info', `installing ${ev.app}`)
       hsmEvent(ev)
     }))
-    log('ok', `${props.app} installed`)
+    log('ok', `${app} installed`)
     missing.value = false
-    await openApp(props.app)
+    if (props.app === app && state.session === session) await openApp(app)
   } catch (e) {
     error.value = errorText(e)
   }

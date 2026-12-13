@@ -5,7 +5,7 @@ import './component.js'
 import { HwDevice } from './wasm.js'
 const {
   state, boot, cancel, run, waitDevice, reconnect, refreshInfo, rememberPlan, discardPlan,
-  startFirmwareUpdate, verifyFirmware, needsFinalInstall,
+  startFirmwareUpdate, verifyFirmware, needsFinalInstall, finishBootloaderUpdate,
 } = await import('../src/lib/store.js')
 
 const original = { version: { seVersion: '1.0', targetId: 123 } }
@@ -128,4 +128,65 @@ test('MCU and image metadata must agree with the plan', () => {
   state.info = { version: { ...next.version, mcuSephVersion: 'accepted' } }
   verifyFirmware(state.fwPlan)
   assert.equal(state.fwResult, '2.0')
+})
+
+test('an unplanned restart cannot trigger a flash and repair requires the observed bootloader', async () => {
+  await assert.rejects(finishBootloaderUpdate({ force: true }), /restart the device first/)
+  const bootloader = { version: { isBootloader: true, mcuBootloaderVersion: 'B' } }
+  state.device = device(bootloader)
+  state.device.disconnected = true
+  HwDevice.reconnectSame = async () => device(bootloader)
+  await finishBootloaderUpdate()
+  assert.equal(state.bootloaderStuck, true)
+  assert.equal(state.fwPhase, null)
+  state.device.disconnected = true
+  HwDevice.reconnectSame = async () => device(next)
+  assert.equal(await finishBootloaderUpdate(), 'running')
+  assert.equal(state.bootloaderStuck, false)
+  assert.equal(state.fwResult, null)
+})
+
+test('cancelled restart does not activate the next step', async () => {
+  const pending = Promise.withResolvers()
+  HwDevice.reconnectSame = () => pending.promise
+  state.device.disconnected = true
+  const waiting = waitDevice('onboarding')
+  cancel()
+  pending.resolve(device(next))
+  await assert.rejects(waiting, { kind: 'Cancelled' })
+  assert.equal(state.waiting, false)
+  assert.equal(state.connected, false)
+})
+
+test('a read-only verification cannot start a pending flash or advance an updater', async () => {
+  rememberPlan({ ...update, shouldFlashMcu: true })
+  state.fwPlan.started = true
+  const bootloader = { version: { isBootloader: true, mcuBootloaderVersion: 'B' } }
+  state.device = device(bootloader)
+  let flashes = 0
+  state.device.flashMcu = async () => { flashes++ }
+  await assert.rejects(startFirmwareUpdate({ verifyOnly: true }), /expected 2.0/)
+  assert.equal(flashes, 0)
+})
+
+test('firmware never repeats a flash after a reboot to the same bootloader or flashes outside the plan', async () => {
+  const bootloader = { version: { isBootloader: true, mcuBootloaderVersion: 'B' } }
+  let flashes = 0
+  const boot = () => Object.assign(device(bootloader), {
+    async flashMcu() {
+      flashes++
+      this.disconnected = true
+      return 'bootloader'
+    },
+  })
+  rememberPlan({ ...update })
+  state.fwPlan.started = true
+  state.device = boot()
+  HwDevice.reconnectSame = async () => boot()
+  await assert.rejects(startFirmwareUpdate(), /not part of this plan/)
+  assert.equal(flashes, 0)
+  state.fwPlan.update.shouldFlashMcu = true
+  await assert.rejects(startFirmwareUpdate(), /repeating a flash/)
+  assert.equal(flashes, 1)
+  assert.equal(state.fwResult, null)
 })
