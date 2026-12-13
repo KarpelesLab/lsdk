@@ -56,6 +56,12 @@ pub struct FirmwareContext {
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FirmwareUpdate {
+    /// Absent in older plans. Resolve a fresh plan before using those.
+    #[serde(default)]
+    pub source: Option<FirmwareSource>,
+    /// MCU names accepted by the target on this device and provider.
+    #[serde(default)]
+    pub accepted_mcus: Vec<String>,
     pub osu: OsuFirmware,
     #[serde(rename = "final")]
     pub final_firmware: FinalFirmware,
@@ -65,6 +71,150 @@ pub struct FirmwareUpdate {
     pub expected_hash: Option<String>,
     /// The MCU must be flashed after the OSU (older models only).
     pub should_flash_mcu: bool,
+}
+
+/// Device context that selected the update. A bootloader may report only
+/// the MCU target and lose the provider suffix of the original firmware.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirmwareSource {
+    pub target_id: u32,
+    pub device_version: u32,
+    pub provider: u32,
+    pub version: String,
+}
+
+impl FirmwareUpdate {
+    /// Check catalog consistency before sending any part of an update.
+    pub fn validate(&self) -> Result<()> {
+        self.final_firmware.image()?;
+        if self.osu.next_se_firmware_final_version != self.final_firmware.id
+            || self.osu.firmware.trim().is_empty()
+            || self.osu.firmware_key.trim().is_empty()
+            || self.final_firmware.name.trim().is_empty()
+        {
+            return Err(Error::InvalidResponse(
+                "inconsistent firmware update".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn final_version(&self, version: &str) -> bool {
+        !version.is_empty()
+            && (version == self.final_firmware.name || version == self.final_firmware.version)
+    }
+
+    /// Check target and version at each reboot. An old bootloader may
+    /// supply neither, so the caller must also pin the transport identity.
+    pub fn check_device(&self, os: &OsVersion) -> Result<()> {
+        self.validate()?;
+        let source = self.source.as_ref().ok_or_else(|| {
+            Error::InvalidInput("missing source device, obtain a fresh firmware plan".into())
+        })?;
+        if os.se_target_id.is_some_and(|id| id != source.target_id) {
+            return Err(Error::InvalidInput(
+                "firmware plan targets another device".into(),
+            ));
+        }
+        let matches = if os.is_bootloader && os.se_version.is_empty() {
+            true
+        } else if os.is_osu || os.se_version.contains("-osu") {
+            os.se_version == self.osu.name
+                || self.osu.name.strip_suffix("-hidden") == Some(os.se_version.as_str())
+        } else {
+            self.final_version(&os.se_version)
+                || (!os.is_bootloader && os.se_version == source.version)
+        };
+        if !matches {
+            return Err(Error::InvalidInput(format!(
+                "device firmware {:?} does not match the update to {}",
+                os.se_version, self.final_firmware.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// If this update required an MCU step, confirm it from a fresh report.
+    pub fn mcu_ready(&self, os: &OsVersion) -> bool {
+        !self.should_flash_mcu
+            || (!os.mcu_version().is_empty()
+                && self
+                    .accepted_mcus
+                    .iter()
+                    .any(|name| name == os.mcu_version()))
+    }
+
+    /// A successful update must be observed on the expected target outside
+    /// both the bootloader and OS updater.
+    pub fn is_installed(&self, os: &OsVersion) -> bool {
+        !os.is_bootloader
+            && !os.is_osu
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|s| s.target_id == os.target_id)
+            && self.final_version(&os.se_version)
+            && self.mcu_ready(os)
+    }
+}
+
+impl McuVersion {
+    fn supports(&self, device_version: u32, provider: Option<u32>) -> bool {
+        provider.is_none_or(|p| self.providers.contains(&p))
+            && (self.device_versions.is_empty() || self.device_versions.contains(&device_version))
+    }
+
+    // Empty values and catalog placeholders ("none", "rien") have no pairing.
+    fn bootloader(&self) -> Option<&str> {
+        let version = self.from_bootloader_version.trim();
+        version
+            .starts_with(|c: char| c.is_ascii_digit())
+            .then_some(version)
+    }
+}
+
+fn needs_mcu(
+    mcus: &[McuVersion],
+    source: &FirmwareSource,
+    current: &str,
+    target: &FinalFirmware,
+) -> Result<bool> {
+    if current.is_empty() {
+        return Ok(false);
+    }
+    let mut matched = false;
+    for m in mcus
+        .iter()
+        .filter(|m| m.name == current && m.supports(source.device_version, Some(source.provider)))
+    {
+        if target.mcu_versions.contains(&m.id) {
+            return Ok(false);
+        }
+        matched = true;
+    }
+    if !matched {
+        return Err(Error::NotFound(format!(
+            "unknown MCU version {current:?} for this device and provider"
+        )));
+    }
+    Ok(true)
+}
+
+fn best_mcu<'a>(
+    mcus: &'a [McuVersion],
+    device_version: u32,
+    provider: u32,
+    target: &FinalFirmware,
+) -> Result<&'a McuVersion> {
+    mcus.iter()
+        .filter(|m| {
+            m.supports(device_version, Some(provider))
+                && m.bootloader().is_some()
+                && target.mcu_versions.contains(&m.id)
+        })
+        .max_by_key(|m| crate::model::parse_version(&m.name))
+        .ok_or_else(|| Error::NotFound("no suitable MCU version".into()))
 }
 
 /// Outcome of one MCU / bootloader flash step.
@@ -426,7 +576,7 @@ impl Manager {
     ) -> Result<Option<FirmwareUpdate>> {
         if os.is_bootloader {
             return Err(Error::App(
-                "device is in bootloader mode: finish the update with repair_mcu (flash the MCU) first".into(),
+                "device is in bootloader mode, resume a pending update or explicitly request MCU repair".into(),
             ));
         }
         let provider = os.provider_id();
@@ -471,23 +621,40 @@ impl Manager {
             .api
             .get_final_firmware_by_id(osu.next_se_firmware_final_version)
             .await?;
-        let mcus = self.api.get_mcu_versions().await?;
-        let should_flash_mcu = match mcus.iter().find(|m| m.name == os.mcu_version()) {
-            Some(current) => !final_firmware.mcu_versions.contains(&current.id),
-            None if os.mcu_version().is_empty() => false,
-            None => {
-                return Err(Error::NotFound(format!(
-                    "unknown MCU version {:?}",
-                    os.mcu_version()
-                )));
-            }
+        let source = FirmwareSource {
+            target_id: os.target_id,
+            device_version: dv.id,
+            provider,
+            version: os.raw_version.clone(),
         };
-        Ok(Some(FirmwareUpdate {
+        let mcus = self.api.get_mcu_versions().await?;
+        let should_flash_mcu = needs_mcu(&mcus, &source, os.mcu_version(), &final_firmware)?;
+        if should_flash_mcu {
+            best_mcu(
+                &mcus,
+                source.device_version,
+                source.provider,
+                &final_firmware,
+            )?;
+        }
+        let accepted_mcus = mcus
+            .iter()
+            .filter(|m| {
+                m.supports(source.device_version, Some(source.provider))
+                    && final_firmware.mcu_versions.contains(&m.id)
+            })
+            .map(|m| m.name.clone())
+            .collect();
+        let update = FirmwareUpdate {
+            source: Some(source),
+            accepted_mcus,
             expected_hash: osu.expected_hash().map(str::to_owned),
             osu,
             final_firmware,
             should_flash_mcu,
-        }))
+        };
+        update.validate()?;
+        Ok(Some(update))
     }
 
     /// Update paths from the device's current final firmware, `depth` OSUs
@@ -608,9 +775,16 @@ impl Manager {
         on_event: &mut dyn FnMut(HsmEvent),
     ) -> Result<()> {
         let os = device.get_version().await?;
-        if os.is_bootloader {
+        update.check_device(&os)?;
+        if os.is_bootloader
+            || os.is_osu
+            || update
+                .source
+                .as_ref()
+                .is_none_or(|s| s.version != os.raw_version)
+        {
             return Err(Error::App(
-                "device is in bootloader mode, flash the MCU instead".into(),
+                "the device no longer runs the source firmware".into(),
             ));
         }
         on_event(HsmEvent::Installing {
@@ -645,6 +819,9 @@ impl Manager {
         firmware_key: &str,
         on_event: &mut dyn FnMut(HsmEvent),
     ) -> Result<()> {
+        if firmware.trim().is_empty() || firmware_key.trim().is_empty() {
+            return Err(Error::InvalidInput("missing firmware name or key".into()));
+        }
         on_event(HsmEvent::Installing {
             name: firmware.to_string(),
         });
@@ -667,7 +844,7 @@ impl Manager {
     /// Whether [`Self::install_final_firmware`] is needed after the OS updater
     /// (and MCU): devices whose final firmware has its own image (Nano S).
     pub fn needs_final_install(update: &FirmwareUpdate) -> bool {
-        update.final_firmware.firmware.is_some()
+        matches!(update.final_firmware.image(), Ok(Some(_)))
     }
 
     /// Last step on devices where [`Self::needs_final_install`]: with the device
@@ -680,22 +857,18 @@ impl Manager {
         on_event: &mut dyn FnMut(HsmEvent),
     ) -> Result<()> {
         let os = device.get_version().await?;
+        update.check_device(&os)?;
         if !os.is_osu {
             return Err(Error::App(
                 "the device is not running the OS updater (it should show \"Update\")".into(),
             ));
         }
         let f = &update.final_firmware;
-        let (firmware, key) = match (&f.firmware, &f.firmware_key) {
-            (Some(fw), Some(k)) => (fw, k),
-            _ => {
-                return Err(Error::App(
-                    "this final firmware has no separate image to install".into(),
-                ));
-            }
-        };
+        let (firmware, key) = f.image()?.ok_or_else(|| {
+            Error::App("this final firmware has no separate image to install".into())
+        })?;
         on_event(HsmEvent::Installing {
-            name: firmware.clone(),
+            name: firmware.to_owned(),
         });
         let target = os.target_id.to_string();
         let url = hsm::build_url(
@@ -725,8 +898,17 @@ impl Manager {
         if !os.is_bootloader {
             return Err(Error::App("device is not in bootloader mode".into()));
         }
-        self.flash_mcu_for(device, &os, &update.final_firmware, on_event)
-            .await
+        update.check_device(&os)?;
+        let source = update.source.as_ref().expect("checked firmware source");
+        self.flash_mcu_for(
+            device,
+            &os,
+            source.device_version,
+            source.provider,
+            &update.final_firmware,
+            on_event,
+        )
+        .await
     }
 
     /// Recovery from bootloader mode without an update context (page reloaded,
@@ -751,7 +933,7 @@ impl Manager {
             .api
             .get_firmware_version(dv.id, &os.se_version, provider)
             .await?;
-        self.flash_mcu_for(device, &os, &final_firmware, on_event)
+        self.flash_mcu_for(device, &os, dv.id, provider, &final_firmware, on_event)
             .await
             .map(Some)
     }
@@ -760,23 +942,16 @@ impl Manager {
         &self,
         device: &Device<T>,
         os: &OsVersion,
+        device_version: u32,
+        provider: u32,
         final_firmware: &FinalFirmware,
         on_event: &mut dyn FnMut(HsmEvent),
     ) -> Result<FlashKind> {
         let mcus = self.api.get_mcu_versions().await?;
-        let provider = os.provider_id();
-        let candidates: Vec<McuVersion> = mcus
-            .into_iter()
-            .filter(|m| {
-                m.providers.contains(&provider)
-                    && m.from_bootloader_version != "none"
-                    && final_firmware.mcu_versions.contains(&m.id)
-            })
-            .collect();
-        let mcu = api::find_best_mcu(&candidates)
-            .ok_or_else(|| Error::NotFound("no suitable MCU version".into()))?;
-        let bootloader_version: String = mcu
+        let mcu = best_mcu(&mcus, device_version, provider, final_firmware)?;
+        let bootloader_version = mcu
             .from_bootloader_version
+            .trim()
             .split('.')
             .take(3)
             .collect::<Vec<_>>()
@@ -974,18 +1149,11 @@ impl Manager {
         for f in finals.iter().filter(|f| for_provider(&f.providers)) {
             let version = f.version.clone().unwrap_or_else(|| f.name.clone());
             for dv in devices.iter().filter(|d| f.device_versions.contains(&d.id)) {
-                for m in mcus.iter().filter(|m| {
-                    f.mcu_versions.contains(&m.id)
-                        && for_provider(&m.providers)
-                        && (m.device_versions.is_empty() || m.device_versions.contains(&dv.id))
-                }) {
-                    // Placeholders ("none", "rien", "") mean no bootloader pairing.
-                    let bl = &m.from_bootloader_version;
-                    let bootloader = if bl.starts_with(|c: char| c.is_ascii_digit()) {
-                        bl.clone()
-                    } else {
-                        String::new()
-                    };
+                for m in mcus
+                    .iter()
+                    .filter(|m| f.mcu_versions.contains(&m.id) && m.supports(dv.id, provider))
+                {
+                    let bootloader = m.bootloader().unwrap_or_default().to_owned();
                     rows.push(VersionRelation {
                         device: device_slug(dv),
                         version: version.clone(),
@@ -1014,5 +1182,110 @@ impl Manager {
         rows.sort_by_key(key);
         rows.dedup();
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod firmware_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn update() -> FirmwareUpdate {
+        serde_json::from_value(json!({
+            "source": {"targetId": 0x31100001, "deviceVersion": 2, "provider": 1, "version": "1.3.1"},
+            "osu": {"id":1, "name":"1.4.2-osu-hidden", "perso":"p", "firmware":"upgrade",
+                    "firmware_key":"k", "next_se_firmware_final_version":2},
+            "final": {"id":2, "name":"1.4.2", "version":"1.4.2", "perso":"p", "firmware":"",
+                      "firmware_key":" ", "mcu_versions":[2,3,4,5,6]},
+            "shouldFlashMcu":false
+        })).unwrap()
+    }
+
+    #[test]
+    fn single_and_split_images() {
+        let mut u = update();
+        assert!(u.final_firmware.firmware.is_none() && u.final_firmware.firmware_key.is_none());
+        assert!(!Manager::needs_final_install(&u));
+        u.final_firmware.firmware = Some("".into());
+        u.final_firmware.firmware_key = Some("".into());
+        assert!(!Manager::needs_final_install(&u));
+        u.validate().unwrap();
+        u.final_firmware.firmware = Some("image".into());
+        assert!(u.validate().is_err());
+        u.final_firmware.firmware_key = Some("key".into());
+        u.validate().unwrap();
+        assert!(Manager::needs_final_install(&u));
+        u.final_firmware.firmware = None;
+        assert!(u.validate().is_err());
+    }
+
+    #[test]
+    fn mcu_matches_provider_and_device_even_with_duplicate_names() {
+        let u = update();
+        let source = u.source.as_ref().unwrap();
+        let mcus: Vec<McuVersion> = serde_json::from_value(json!([
+            {"id":1,"name":"1.1","device_versions":[1],"providers":[1],"from_bootloader_version":"0.8"},
+            {"id":2,"name":"1.1","device_versions":[2],"providers":[1],"from_bootloader_version":"0.8"},
+            {"id":3,"name":"2.0","device_versions":[3],"providers":[1],"from_bootloader_version":"1.1"},
+            {"id":4,"name":"2.1","device_versions":[2],"providers":[2],"from_bootloader_version":"1.1"},
+            {"id":5,"name":"2.2","providers":[1],"from_bootloader_version":"rien"},
+            {"id":6,"name":"2.3","providers":[1],"from_bootloader_version":"none"}
+        ])).unwrap();
+        assert!(!needs_mcu(&mcus, source, "1.1", &u.final_firmware).unwrap());
+        assert!(needs_mcu(&mcus, source, "2.0", &u.final_firmware).is_err());
+        assert!(needs_mcu(&mcus, source, "2.1", &u.final_firmware).is_err());
+        assert_eq!(best_mcu(&mcus, 2, 1, &u.final_firmware).unwrap().id, 2);
+        assert!(best_mcu(&mcus, 1, 1, &u.final_firmware).is_err());
+    }
+
+    #[test]
+    fn only_the_selected_final_os_completes_an_update() {
+        let u = update();
+        for (version, installed) in [("1.4.2-osu", false), ("1.3.1", false), ("1.4.2", true)] {
+            let mut raw = vec![0x31, 0x10, 0, 1, version.len() as u8];
+            raw.extend_from_slice(version.as_bytes());
+            let mut os = OsVersion::parse(&raw).unwrap();
+            u.check_device(&os).unwrap();
+            assert_eq!(u.is_installed(&os), installed);
+            os.is_bootloader = true;
+            assert!(!u.is_installed(&os));
+            os.se_target_id = Some(0x33100001);
+            assert!(u.check_device(&os).is_err());
+        }
+    }
+
+    #[test]
+    fn required_mcu_must_be_observed() {
+        let mut u = update();
+        u.should_flash_mcu = true;
+        u.accepted_mcus.push("1.5".into());
+        let mut os = OsVersion::parse(b"\x31\x10\x00\x01\x051.4.2").unwrap();
+        assert!(!u.is_installed(&os));
+        os.mcu_seph_version = "1.4".into();
+        assert!(!u.is_installed(&os));
+        os.mcu_seph_version = "1.5".into();
+        assert!(u.is_installed(&os));
+    }
+
+    #[tokio::test]
+    async fn malformed_plan_or_other_updater_cannot_start_install() {
+        use crate::transport::mock::MockTransport;
+        let mut u = update();
+        u.final_firmware.firmware = Some("fw".into());
+        let m = Manager::default();
+        let t = MockTransport::new().expect("e001000000", "31100001 05 312e332e31 9000");
+        assert!(matches!(
+            m.install_osu(&Device::new(&t), &u, &mut |_| {}).await,
+            Err(Error::InvalidResponse(_))
+        ));
+        assert_eq!(t.sent().len(), 1);
+        u.final_firmware.firmware_key = Some("key".into());
+        let t = MockTransport::new().expect("e001000000", "31100001 09 312e342e312d6f7375 9000");
+        assert!(matches!(
+            m.install_final_firmware(&Device::new(&t), &u, &mut |_| {})
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(t.sent().len(), 1);
     }
 }

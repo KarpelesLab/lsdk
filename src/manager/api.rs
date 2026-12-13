@@ -24,6 +24,13 @@ pub struct DeviceVersion {
     pub se_firmware_final_versions: Vec<u32>,
 }
 
+/// The catalog uses both null and empty strings for an absent image.
+fn image_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|s| !s.trim().is_empty()))
+}
+
 /// A final (installed) secure element firmware.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FinalFirmware {
@@ -31,9 +38,9 @@ pub struct FinalFirmware {
     pub name: String,
     pub version: String,
     pub perso: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "image_field")]
     pub firmware: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "image_field")]
     pub firmware_key: Option<String>,
     #[serde(default)]
     pub hash: Option<String>,
@@ -47,6 +54,26 @@ pub struct FinalFirmware {
     pub description: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
+}
+
+impl FinalFirmware {
+    /// The separate image and its key, if this update requires one.
+    /// A partial descriptor is an error even on a single-image device.
+    pub fn image(&self) -> Result<Option<(&str, &str)>> {
+        let firmware = self.firmware.as_deref().filter(|s| !s.trim().is_empty());
+        let key = self
+            .firmware_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        match (firmware, key) {
+            (None, None) => Ok(None),
+            (Some(name), Some(key)) => Ok(Some((name, key))),
+            _ => Err(Error::InvalidResponse(format!(
+                "incomplete firmware image or key for {}",
+                self.name
+            ))),
+        }
+    }
 }
 
 /// An OS updater: the package that moves a device to a new final firmware.
@@ -81,9 +108,9 @@ pub struct CatalogFinal {
     pub version: Option<String>,
     #[serde(default)]
     pub perso: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "image_field")]
     pub firmware: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "image_field")]
     pub firmware_key: Option<String>,
     #[serde(default)]
     pub hash: Option<String>,
@@ -111,9 +138,9 @@ pub struct CatalogOsu {
     pub name: String,
     #[serde(default)]
     pub perso: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "image_field")]
     pub firmware: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "image_field")]
     pub firmware_key: Option<String>,
     #[serde(default)]
     pub hash: Option<String>,
