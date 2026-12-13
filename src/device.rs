@@ -245,16 +245,15 @@ impl<T: Transport> Device<T> {
         script: &str,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()> {
-        let apdus: Vec<Vec<u8>> = script
-            .lines()
-            .map(|l| l.split('#').next().unwrap_or_default().trim())
-            .filter(|l| !l.is_empty())
-            .map(|l| hex::decode(l.replace(' ', "")))
-            .collect::<core::result::Result<_, _>>()
-            .map_err(|e| Error::InvalidInput(format!("APDU script: {e}")))?;
-        if apdus.is_empty() {
-            return Err(Error::InvalidInput("empty APDU script".into()));
-        }
+        let apdus = parse_script(script)?;
+        self.run_apdus(&apdus, on_progress).await
+    }
+
+    async fn run_apdus(
+        &self,
+        apdus: &[Vec<u8>],
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<()> {
         let total = apdus.len();
         for (i, apdu) in apdus.iter().enumerate() {
             let r = crate::apdu::Response::from_raw(self.exchange_raw(apdu).await?)?;
@@ -276,16 +275,24 @@ impl<T: Transport> Device<T> {
     }
 
     /// Install a language pack from its signed APDU script, replacing the
-    /// installed packs (one at a time is supported).
+    /// installed packs (one at a time is supported). Validate the complete
+    /// create/load/commit sequence before deleting any pack. Signature
+    /// verification still happens on the device at commit time.
     pub async fn install_language_script(
         &self,
         script: &str,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()> {
-        for installed in self.list_language_packs().await? {
-            self.delete_language_pack(installed.id as u8).await?;
+        let apdus = parse_script(script)?;
+        validate_language_script(&apdus)?;
+        let installed = self.list_language_packs().await?;
+        if installed.iter().any(|p| p.id > u8::MAX.into()) {
+            return Err(Error::InvalidResponse("invalid language pack id".into()));
         }
-        self.run_apdu_script(script, on_progress).await
+        for pack in installed {
+            self.delete_language_pack(pack.id as u8).await?;
+        }
+        self.run_apdus(&apdus, on_progress).await
     }
 
     /// Remove a language pack (the device may ask for confirmation).
@@ -407,6 +414,58 @@ impl<T: Transport> Device<T> {
     }
 }
 
+fn parse_script(script: &str) -> Result<Vec<Vec<u8>>> {
+    let mut apdus = Vec::new();
+    for (i, line) in script.lines().enumerate() {
+        let command = line.split('#').next().unwrap_or_default().trim();
+        if command.is_empty() {
+            continue;
+        }
+        let raw = hex::decode(command.replace([' ', '\t'], ""))
+            .map_err(|e| Error::InvalidInput(format!("APDU script line {}: {e}", i + 1)))?;
+        if raw.len() < 4 || (raw.len() > 4 && raw.len() != 5 + raw[4] as usize) {
+            return Err(Error::InvalidInput(format!(
+                "bad APDU length on line {}",
+                i + 1
+            )));
+        }
+        apdus.push(raw);
+    }
+    if apdus.is_empty() {
+        return Err(Error::InvalidInput("empty APDU script".into()));
+    }
+    Ok(apdus)
+}
+
+fn validate_language_script(apdus: &[Vec<u8>]) -> Result<()> {
+    let invalid =
+        || Error::InvalidInput("invalid language pack create/load/commit sequence".into());
+    let [create, chunks @ .., commit] = apdus else {
+        return Err(invalid());
+    };
+    let [0xe0, 0x30, lang, 0, 4, size @ ..] = create.as_slice() else {
+        return Err(invalid());
+    };
+    let size = u32::from_be_bytes(size.try_into().map_err(|_| invalid())?);
+    let mut loaded = 0u32;
+    for chunk in chunks {
+        let [0xe0, 0x31, id, 0, _, a, b, c, d, data @ ..] = chunk.as_slice() else {
+            return Err(invalid());
+        };
+        if lang != id || data.is_empty() || u32::from_be_bytes([*a, *b, *c, *d]) != loaded {
+            return Err(invalid());
+        }
+        loaded = loaded.checked_add(data.len() as u32).ok_or_else(invalid)?;
+    }
+    let [0xe0, 0x32, id, 0, _, len, sig @ ..] = commit.as_slice() else {
+        return Err(invalid());
+    };
+    if id != lang || size == 0 || size != loaded || sig.is_empty() || sig.len() != *len as usize {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +493,44 @@ mod tests {
         let apps = block_on(d.list_apps()).unwrap();
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "eth");
+        assert!(d.transport().is_done());
+    }
+
+    #[test]
+    fn language_replacement_validates_before_delete() {
+        let create = "e03002000400000002";
+        let load = "e03102000600000000abcd";
+        let commit = "e032020003020102";
+        for script in [
+            "# empty".into(),
+            format!("{create}\nnot hex"),
+            format!("{create}\n{load}\ne03202000302"),
+            format!("{create}\n{load}"),
+            format!("{create}\ne03102000600000001abcd\n{commit}"),
+            format!("{create}\n{load}\ne032030003020102"),
+            "e033020000".into(),
+        ] {
+            let d = Device::new(MockTransport::new());
+            assert!(matches!(
+                block_on(d.install_language_script(&script, &mut |_, _| {})),
+                Err(Error::InvalidInput(_))
+            ));
+            assert!(d.transport().sent().is_empty());
+        }
+
+        let d = Device::new(
+            MockTransport::new()
+                .expect("e034000000", "0109010104000100009000")
+                .expect("e034010000", "9000")
+                .expect("e033010000", "9000")
+                .expect(create, "9000")
+                .expect(load, "9000")
+                .expect(commit, "9000"),
+        );
+        let script = format!("# language pack\n{create}\n{load} # data\n{commit}");
+        let mut progress = Vec::new();
+        block_on(d.install_language_script(&script, &mut |i, n| progress.push((i, n)))).unwrap();
+        assert_eq!(progress, [(1, 3), (2, 3), (3, 3)]);
         assert!(d.transport().is_done());
     }
 
