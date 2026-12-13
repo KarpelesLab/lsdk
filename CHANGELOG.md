@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/KarpelesLab/lsdk/compare/v0.3.1...v0.4.0) - 2026-12-13
+
+### Other
+
+- Stop legacy erase on device changes, lost PIN replies or unchanged counters
+- Use the shared private writer for Recover and test the generated offline verifier
+- Exercise CLI, standalone wasm, documentation and browser behavior in CI
+- Document safe workflows, CLI changes and outscript migration and compile README examples
+- Guard browser transitions and exercise generated WebHID bindings
+- Protect keys, captures and update plans and verify bootloader transitions
+- Plan app upgrades across dependencies and revalidate before removing installed versions
+- Test interrupted HSM sessions using scripted WebSocket messages
+- Validate app layout and reserve padding before replacement and during dry runs
+- Keep browser Recover downloads tied to their configuration and verify shares offline
+- Bind firmware plans to the selected device and verify completion on resume
+- Verify firmware after reconnect and isolate browser operations by device
+- Verify Recover shares offline and publish private backup sets without overwriting
+- Validate language scripts before replacing an installed pack
+- Validate firmware plans and use consistent device and MCU catalog rules
+- Handle explicit PSBT v0 and sign and finalize BIP370 PSBT v2
+- Require explicit live installs, keep firmware checks read-only and avoid APDU replay
+- Preflight legacy updates, normalize BIP39 passphrases and guard WebHID reconnects
+- Validate Bitcoin spends and finalize nested SegWit inputs and change
+- Bind browser broadcasts and balances to the reviewed transaction and account
+- Upgrade outscript to 0.4.2, use checked U256 amounts and enable standalone wasm timers
+- Reject early disconnects and incomplete HSM firmware transfers
+
 ### Changed
 
 - Upgrade outscript to 0.4.2. Ethereum amounts now use `eth::U256`.
