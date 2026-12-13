@@ -17,6 +17,9 @@ use lsdk::transport::tcp::TcpTransport;
 use lsdk::{Device, Error, Result};
 use serde::Serialize;
 
+#[path = "lsdk/firmware.rs"]
+mod firmware;
+
 #[derive(Parser)]
 #[command(
     name = "lsdk",
@@ -743,8 +746,13 @@ enum FirmwareCmd {
         #[arg(long)]
         osu: Option<String>,
     },
+    /// Remove the saved firmware plan without contacting a device.
+    DiscardPending,
     /// Install the latest firmware (OSU, then MCU if needed).
     Update {
+        /// Continue or verify a saved update on the same device. Does not resend the OSU.
+        #[arg(long, conflicts_with = "osu")]
+        resume: bool,
         /// OS updater to use instead of the latest (e.g. 1.4.2-osu-hidden).
         #[arg(long)]
         osu: Option<String>,
@@ -1779,10 +1787,11 @@ async fn hw1_update(
             (steps, false, Some(fw))
         };
         for file in lsdk::btchip_update::preflight_files(&steps)? {
-            if !scripts.contains_key(&file) {
-                let script = hw1_script(dir, &file).await?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = scripts.entry(file) {
+                let file = entry.key();
+                let script = hw1_script(dir, file).await?;
                 eprintln!("> verified {file} ({} APDUs)", script.len());
-                scripts.insert(file, script);
+                entry.insert(script);
             }
         }
         if dry_run {
@@ -3038,20 +3047,8 @@ async fn run(cli: Cli) -> Result<()> {
                 eprintln!("> OSU captured to {}", log.display());
             }
             if want_final {
-                // A single-image update (e.g. Nano S 2.x, Nano X 2.2.3) has no
-                // separate final image: the catalog gives empty firmware names.
-                let final_fw = update
-                    .final_firmware
-                    .firmware
-                    .as_deref()
-                    .filter(|s| !s.is_empty());
-                let final_key = update
-                    .final_firmware
-                    .firmware_key
-                    .as_deref()
-                    .filter(|s| !s.is_empty());
-                match (final_fw, final_key) {
-                    (Some(fw), Some(key)) => {
+                match update.final_firmware.image()? {
+                    Some((fw, key)) => {
                         let log = out.join("final.log");
                         if !emulated {
                             apdu_log::start(&log)?;
@@ -3073,7 +3070,7 @@ async fn run(cli: Cli) -> Result<()> {
                         r?;
                         eprintln!("> final firmware captured to {}", log.display());
                     }
-                    _ => eprintln!("> final firmware has no separate image to download"),
+                    None => eprintln!("> final firmware has no separate image to download"),
                 }
             }
             return Ok(());
@@ -3083,283 +3080,31 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             check_update(&manager, &open(&cli)?, osu.as_deref()).await?;
         }
-        Cmd::Firmware { cmd } => {
-            if let FirmwareCmd::Update { log: Some(p), .. } | FirmwareCmd::Repair { log: Some(p) } =
-                cmd
-            {
+        Cmd::Firmware {
+            cmd: FirmwareCmd::DiscardPending,
+        } => firmware::discard()?,
+        Cmd::Firmware {
+            cmd: FirmwareCmd::Repair { log },
+        } => {
+            if let Some(p) = log {
                 apdu_log::start(p)?;
             }
-            let d = open(&cli)?;
-            let os = d.get_version().await?;
-            let expected = DeviceIdentity::of(&cli, &d);
-            // An update interrupted in bootloader mode resumes from its saved
-            // plan: old bootloaders don't report the target firmware.
-            let pending_path = config_dir().join("pending-update.json");
-            let pending: Option<lsdk::manager::ops::FirmwareUpdate> =
-                std::fs::read_to_string(&pending_path)
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok());
-            let update = if os.is_bootloader
-                && matches!(cmd, FirmwareCmd::Update { .. })
-                && let Some(p) = pending
-            {
-                eprintln!(
-                    "> resuming the update to {} (saved in {})",
-                    p.final_firmware.name,
-                    pending_path.display()
-                );
-                Some(p)
-            } else if os.is_bootloader || matches!(cmd, FirmwareCmd::Repair { .. }) {
-                drop(d);
-                repair_loop(&cli, &manager, &expected).await?;
-                return Ok(());
-            } else {
-                let osu = match cmd {
-                    FirmwareCmd::Check { osu } | FirmwareCmd::Update { osu, .. } => osu.as_deref(),
-                    _ => None,
-                };
-                if osu.is_some() && os.is_osu {
-                    eprintln!(
-                        "> the device already runs the OS updater {}: --osu ignored",
-                        os.raw_version
-                    );
-                }
-                manager.firmware_update_via(&os, osu).await?
-            };
-            match (cmd, update) {
-                (
-                    FirmwareCmd::Repair { .. }
-                    | FirmwareCmd::Hash { .. }
-                    | FirmwareCmd::Paths { .. }
-                    | FirmwareCmd::Download { .. }
-                    | FirmwareCmd::FromLog { .. }
-                    | FirmwareCmd::Table { .. }
-                    | FirmwareCmd::Mcu { .. },
-                    _,
-                ) => {
-                    unreachable!()
-                }
-                (_, None) => println!("firmware {} is up to date", os.se_version),
-                (FirmwareCmd::Check { .. }, Some(u)) => print(&u),
-                (FirmwareCmd::Update { skip_mcu, .. }, Some(mut u)) => {
-                    if *skip_mcu && u.should_flash_mcu {
-                        eprintln!(
-                            "> --skip-mcu: keeping MCU {} although {} lists MCU ids {:?}",
-                            os.mcu_version(),
-                            u.final_firmware.name,
-                            u.final_firmware.mcu_versions
-                        );
-                        u.should_flash_mcu = false;
-                    }
-                    eprintln!(
-                        "updating {} -> {} (OSU {}, id {})",
-                        os.se_version, u.final_firmware.name, u.osu.name, u.osu.id
-                    );
-                    apdu_log::note(format_args!(
-                        "update plan: {}",
-                        serde_json::to_string(&u).unwrap_or_default()
-                    ));
-                    if let Some(dir) = pending_path.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    let _ = std::fs::write(
-                        &pending_path,
-                        serde_json::to_string(&u).unwrap_or_default(),
-                    );
-                    eprintln!(
-                        "> plan: {}, {}, {}",
-                        if os.is_osu || os.is_bootloader {
-                            "OS updater already installed"
-                        } else {
-                            "install the OS updater"
-                        },
-                        if u.should_flash_mcu {
-                            format!(
-                                "flash the MCU (device has {}, the target needs MCU ids {:?})",
-                                os.mcu_version(),
-                                u.final_firmware.mcu_versions
-                            )
-                        } else {
-                            "no MCU flash".into()
-                        },
-                        if lsdk::manager::Manager::needs_final_install(&u) {
-                            "then the final firmware"
-                        } else {
-                            "no separate final firmware"
-                        }
-                    );
-                    // Already in the OS updater with nothing to flash: the open
-                    // connection is the one the final firmware goes through.
-                    let mut ready = if os.is_osu && !u.should_flash_mcu {
-                        Some(d)
-                    } else {
-                        if !os.is_osu && !os.is_bootloader {
-                            match &u.expected_hash {
-                                Some(h) => {
-                                    eprintln!(
-                                        "> the device will show the OSU hash, compare it with:"
-                                    );
-                                    eprintln!(">   {h}");
-                                    if let Some(api) = u.osu.hash.as_deref().filter(|a| a != h) {
-                                        eprintln!(
-                                            ">   (manager API says {api}, known to be wrong for {})",
-                                            u.osu.name
-                                        );
-                                    }
-                                }
-                                None => eprintln!(
-                                    "> the manager API gives no hash for {}: nothing to compare against",
-                                    u.osu.name
-                                ),
-                            }
-                            eprintln!("> installing the OS updater: confirm on the device");
-                            apdu_log::note(format_args!(
-                                "step: install the OS updater {}",
-                                u.osu.name
-                            ));
-                            manager.install_osu(&d, &u, &mut progress).await?;
-                        }
-                        drop(d);
-                        None
-                    };
-                    // Reopen the device (it reboots between steps) and read its state.
-                    // Each new state seen is logged, so waits are visible.
-                    async fn state(
-                        cli: &Cli,
-                        expected: &DeviceIdentity,
-                        wait: Duration,
-                    ) -> Result<(Device<Link>, lsdk::os::OsVersion)> {
-                        static LAST: std::sync::Mutex<String> =
-                            std::sync::Mutex::new(String::new());
-                        // A TCP connect failure counts as "not there yet".
-                        let d = reopen(cli, expected, wait).map_err(|e| match e {
-                            Error::Transport(_) => Error::NoDevice,
-                            e => e,
-                        })?;
-                        let os = d.get_version().await?;
-                        let seen = format!(
-                            "{}{} (MCU {})",
-                            os.raw_version,
-                            if os.is_bootloader {
-                                " [bootloader]"
-                            } else if os.is_osu {
-                                " [OS updater]"
-                            } else {
-                                ""
-                            },
-                            if os.is_bootloader {
-                                &os.mcu_bootloader_version
-                            } else {
-                                os.mcu_version()
-                            }
-                        );
-                        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-                        if *last != seen {
-                            apdu_log::note(format_args!("device state: {seen}"));
-                            eprintln!("> device: {seen}");
-                            *last = seen;
-                        }
-                        drop(last);
-                        Ok((d, os))
-                    }
-                    if ready.is_none() {
-                        eprintln!("> waiting for the device to come back");
-                    }
-                    if u.should_flash_mcu {
-                        // The device must be put in bootloader mode by hand.
-                        let start = std::time::Instant::now();
-                        let mut asked = false;
-                        let mut flashed = 0;
-                        loop {
-                            if start.elapsed() > Duration::from_secs(15 * 60) {
-                                return Err(Error::App(
-                                    "the device never entered bootloader mode".into(),
-                                ));
-                            }
-                            let (d, os) =
-                                match state(&cli, &expected, Duration::from_secs(60)).await {
-                                    Ok(x) => x,
-                                    Err(Error::NoDevice) => continue,
-                                    Err(e) => return Err(e),
-                                };
-                            if os.is_bootloader {
-                                apdu_log::note(format_args!("step: flash the MCU"));
-                                let kind = manager.flash_mcu(&d, &u, &mut progress).await?;
-                                eprintln!("> flashed {kind:?}");
-                                flashed += 1;
-                                if flashed > 6 {
-                                    return Err(Error::App(
-                                        "still in bootloader mode after 6 flashes".into(),
-                                    ));
-                                }
-                                drop(d);
-                                std::thread::sleep(Duration::from_secs(3));
-                                continue;
-                            }
-                            if flashed > 0 {
-                                break;
-                            }
-                            if !asked {
-                                eprintln!(
-                                    "> the MCU must be updated from bootloader mode: unplug the device, then hold its left button while plugging it back in, until it shows \"Bootloader\""
-                                );
-                                asked = true;
-                            }
-                            drop(d);
-                            std::thread::sleep(Duration::from_secs(2));
-                        }
-                    }
-                    if lsdk::manager::Manager::needs_final_install(&u) {
-                        // Back in the OS updater ("Update"): send the final firmware.
-                        let start = std::time::Instant::now();
-                        let d = loop {
-                            if let Some(d) = ready.take() {
-                                break d;
-                            }
-                            if start.elapsed() > Duration::from_secs(5 * 60) {
-                                return Err(Error::App(
-                                    "the device did not come back to the OS updater (\"Update\")"
-                                        .into(),
-                                ));
-                            }
-                            match state(&cli, &expected, Duration::from_secs(60)).await {
-                                Ok((d, os)) if os.is_osu => break d,
-                                Ok((_, os)) if os.is_bootloader => {
-                                    return Err(Error::App(
-                                        "the device is still in bootloader mode: run the update again".into(),
-                                    ));
-                                }
-                                Ok((_, os)) => {
-                                    let _ = std::fs::remove_file(&pending_path);
-                                    println!(
-                                        "the device runs {}: nothing left to do",
-                                        os.se_version
-                                    );
-                                    return Ok(());
-                                }
-                                Err(Error::NoDevice) => continue,
-                                Err(e) => return Err(e),
-                            }
-                        };
-                        eprintln!("> installing the final firmware {}", u.final_firmware.name);
-                        apdu_log::note(format_args!(
-                            "step: install the final firmware {}",
-                            u.final_firmware.name
-                        ));
-                        manager
-                            .install_final_firmware(&d, &u, &mut progress)
-                            .await?;
-                        let _ = std::fs::remove_file(&pending_path);
-                        println!(
-                            "firmware {} installed: the device restarts; follow its instructions",
-                            u.final_firmware.name
-                        );
-                    } else {
-                        let _ = std::fs::remove_file(&pending_path);
-                        println!("update sent, follow the instructions on the device");
-                    }
-                }
+            let expected = DeviceIdentity::of(&cli, &open(&cli)?);
+            repair_loop(&cli, &manager, &expected).await?;
+        }
+        Cmd::Firmware {
+            cmd:
+                FirmwareCmd::Update {
+                    osu,
+                    skip_mcu,
+                    resume,
+                    log,
+                },
+        } => {
+            if let Some(p) = log {
+                apdu_log::start(p)?;
             }
+            firmware::update(&cli, &manager, osu.as_deref(), *skip_mcu, *resume).await?;
         }
         Cmd::Apdu { hex } => {
             let raw = hex::decode(hex.replace(' ', ""))
@@ -3689,6 +3434,7 @@ async fn check_update<T: lsdk::Transport>(
 
 /// Flash MCU / bootloader while the device stays in bootloader mode.
 async fn repair_loop(cli: &Cli, manager: &Manager, expected: &DeviceIdentity) -> Result<()> {
+    let mut seen = Vec::new();
     for _ in 0..6 {
         let d = reopen(cli, expected, Duration::from_secs(300))?;
         let os = d.get_version().await?;
@@ -3699,6 +3445,12 @@ async fn repair_loop(cli: &Cli, manager: &Manager, expected: &DeviceIdentity) ->
             );
             return Ok(());
         }
+        if seen.contains(&os.raw_version) {
+            return Err(Error::App(
+                "bootloader unchanged after transfer, refusing to repeat the flash".into(),
+            ));
+        }
+        seen.push(os.raw_version.clone());
         eprintln!(
             "bootloader {}, installed firmware {}",
             os.maj_min(),
@@ -3709,7 +3461,7 @@ async fn repair_loop(cli: &Cli, manager: &Manager, expected: &DeviceIdentity) ->
             os.maj_min()
         ));
         let kind = manager.repair_mcu(&d, &mut progress).await?;
-        eprintln!("flashed {kind:?}, waiting for the device to restart...");
+        eprintln!("sent {kind:?}, waiting for the device to restart...");
         drop(d);
         std::thread::sleep(Duration::from_secs(5));
     }
