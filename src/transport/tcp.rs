@@ -17,17 +17,19 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::transport::Transport;
 
 /// A device behind a TCP socket.
 pub struct TcpTransport {
-    stream: Mutex<TcpStream>,
+    stream: Mutex<Option<TcpStream>>,
 }
 
 fn io_err(e: std::io::Error) -> Error {
     match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Error::Timeout,
         std::io::ErrorKind::UnexpectedEof
         | std::io::ErrorKind::ConnectionReset
         | std::io::ErrorKind::BrokenPipe => Error::Disconnected,
@@ -42,16 +44,35 @@ impl TcpTransport {
         let stream = TcpStream::connect(addr).map_err(|e| Error::Transport(e.to_string()))?;
         let _ = stream.set_nodelay(true);
         Ok(TcpTransport {
-            stream: Mutex::new(stream),
+            stream: Mutex::new(Some(stream)),
         })
+    }
+
+    /// Set an inactivity timeout for reads and writes. The default (`None`)
+    /// waits indefinitely. An interrupted command may have been accepted by
+    /// the device. Reconnect and check its state before sending more commands.
+    pub fn set_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        let stream = self
+            .stream
+            .lock()
+            .map_err(|_| Error::Transport("poisoned lock".into()))?;
+        let s = stream.as_ref().ok_or(Error::Disconnected)?;
+        s.set_read_timeout(timeout).map_err(io_err)?;
+        s.set_write_timeout(timeout).map_err(io_err)
     }
 
     /// Sends one APDU and waits for its response (data and status word).
     pub fn exchange_blocking(&self, apdu: &[u8]) -> Result<Vec<u8>> {
-        let mut s = self
+        if apdu.len() > MAX_FRAME {
+            return Err(Error::InvalidInput("APDU too large".into()));
+        }
+        let mut stream = self
             .stream
             .lock()
             .map_err(|_| Error::Transport("poisoned lock".into()))?;
+        // Only restore the stream once a complete response was received.
+        // A late or partial reply must never be read as the next reply.
+        let mut s = stream.take().ok_or(Error::Disconnected)?;
         let mut req = (apdu.len() as u32).to_be_bytes().to_vec();
         req.extend_from_slice(apdu);
         s.write_all(&req).map_err(io_err)?;
@@ -65,6 +86,7 @@ impl TcpTransport {
         }
         let mut resp = vec![0u8; n + 2];
         s.read_exact(&mut resp).map_err(io_err)?;
+        *stream = Some(s);
         Ok(resp)
     }
 }
@@ -110,6 +132,9 @@ pub async fn serve<S: Read + Write>(
                 resp.len()
             )));
         }
+        if resp.len() - 2 > MAX_FRAME {
+            return Err(Error::InvalidResponse("response too large".into()));
+        }
         let mut out = ((resp.len() - 2) as u32).to_be_bytes().to_vec();
         out.extend_from_slice(&resp);
         stream.write_all(&out).map_err(io_err)?;
@@ -121,6 +146,35 @@ pub async fn serve<S: Read + Write>(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn bridge_propagates_lost_reply_without_repeating_the_apdu() {
+        let mut calls = 0;
+        let stream = std::io::Cursor::new(vec![0, 0, 0, 1, 42, 0, 0, 0, 1, 43]);
+        let result = block_on(serve(stream, async |apdu: &[u8]| {
+            calls += 1;
+            assert_eq!(apdu, [42]);
+            Err(Error::Disconnected)
+        }));
+        assert!(matches!(result, Err(Error::Disconnected)));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn timeout_drops_connection_with_pending_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = TcpTransport::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        t.set_timeout(Some(Duration::from_millis(30))).unwrap();
+        assert!(matches!(t.exchange_blocking(&[42]), Err(Error::Timeout)));
+        assert!(matches!(
+            t.exchange_blocking(&[43]),
+            Err(Error::Disconnected)
+        ));
+        let mut request = Vec::new();
+        peer.read_to_end(&mut request).unwrap();
+        assert_eq!(request, [0, 0, 0, 1, 42]);
+    }
 
     #[test]
     fn speculos_framing() {

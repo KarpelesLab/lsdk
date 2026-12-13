@@ -9,7 +9,7 @@ use lsdk::btchip;
 use lsdk::hsm::HsmEvent;
 use lsdk::manager::Manager;
 use lsdk::path::DerivationPath;
-use lsdk::transport::hid::HidTransport;
+use lsdk::transport::hid::{HidDeviceInfo, HidTransport};
 use lsdk::transport::tcp::TcpTransport;
 use lsdk::{Device, Error, Result};
 use serde::Serialize;
@@ -21,7 +21,7 @@ use serde::Serialize;
     about = "Manage and use hardware wallets over USB HID"
 )]
 struct Cli {
-    /// Device path (from `lsdk list`); defaults to the first device.
+    /// Device path (from `lsdk list`). Required when multiple devices are attached.
     #[arg(long, global = true)]
     device: Option<String>,
     /// Linux: talk to the device over raw USB (usbfs) instead of hidraw. Used
@@ -31,8 +31,12 @@ struct Cli {
     usbfs: bool,
     /// Talk to a device over TCP (Speculos's APDU protocol, e.g. Speculos or
     /// ledger_console) at host:port instead of USB.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "device")]
+    #[cfg_attr(target_os = "linux", arg(conflicts_with = "usbfs"))]
     tcp: Option<String>,
+    /// TCP read and write inactivity timeout in seconds (client and serve).
+    #[arg(long, global = true, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..))]
+    tcp_timeout: u64,
     /// Manager API base URL.
     #[arg(long, global = true, default_value = lsdk::manager::api::DEFAULT_BASE_URL)]
     api: String,
@@ -193,8 +197,8 @@ enum Cmd {
     Apdu { hex: String },
     /// Expose the device on a TCP port in Speculos's APDU protocol, so tools
     /// made for Speculos (`--tcp`, ledgerblue, hw-transport-node-speculos...)
-    /// can use real hardware. One client at a time; the device is reopened
-    /// when it re-enumerates (an app opened or closed).
+    /// can use real hardware. On device loss the client is dropped. Check the
+    /// device state before resending a command, as only its reply may be lost.
     Serve {
         /// Address to listen on. Anything that can connect can drive the
         /// device: keep it on loopback unless the network is trusted.
@@ -572,22 +576,14 @@ enum AppCmd {
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
-    /// Download (capture) an app's install stream from the vendor HSM without
-    /// installing it: resolves the app by name in the catalog, then relays the
-    /// `/install` stream. With `--device-key` it captures against an emulated
-    /// device (nothing is flashed); against a real device it installs the app.
+    /// Capture an app install on an emulated device or explicitly install it
+    /// on the selected device while logging the wire traffic.
     Download {
         /// App name as in `lsdk catalog` (e.g. "Bitcoin"). Matched
         /// case-insensitively against the catalog name and display name.
         name: String,
-        /// Emulate a device from a dumped SE key instead of the connected one,
-        /// so the stream is only captured.
-        #[arg(long)]
-        device_key: Option<std::path::PathBuf>,
-        /// Override the emulated device's GET_VERSION (hex): sets the target id
-        /// and OS version used to resolve the catalog.
-        #[arg(long)]
-        as_version: Option<String>,
+        #[command(flatten)]
+        mode: DownloadMode,
         /// Directory to write the captured `.fw` / `.log` into.
         #[arg(long, default_value = ".")]
         out: std::path::PathBuf,
@@ -595,6 +591,42 @@ enum AppCmd {
         #[arg(long)]
         label: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct DownloadMode {
+    /// Capture only. Emulate a device from a dumped SE key (decrypted .fw and .log).
+    #[arg(long, required_unless_present = "install", conflicts_with_all = ["install", "device", "tcp"])]
+    #[cfg_attr(target_os = "linux", arg(conflicts_with = "usbfs"))]
+    device_key: Option<std::path::PathBuf>,
+    /// Install on the selected USB or TCP device. Records a wire log only.
+    #[arg(long)]
+    install: bool,
+    /// Override the emulated GET_VERSION response (hex without status word).
+    #[arg(long, requires = "device_key", conflicts_with = "install")]
+    as_version: Option<String>,
+}
+
+impl DownloadMode {
+    fn open(&self, cli: &Cli) -> Result<Device<Link>> {
+        if let Some(path) = &self.device_key {
+            let mut t = lsdk::transport::keyfile::KeyFileTransport::open(path)?;
+            if let Some(v) = &self.as_version {
+                let raw = hex::decode(v.trim_start_matches("0x"))
+                    .map_err(|e| Error::InvalidInput(format!("--as-version: {e}")))?;
+                t.set_get_version(raw);
+            }
+            apdu_log::note(format_args!("emulating a device from {}", path.display()));
+            return Ok(Device::new(Link::Keyfile(Box::new(t))));
+        }
+        if !self.install {
+            return Err(Error::InvalidInput(
+                "specify --device-key or --install".into(),
+            ));
+        }
+        eprintln!("> --install will change the connected device and record a wire log only");
+        open(cli)
+    }
 }
 
 /// App image and install options (`app load`, console `install`).
@@ -731,17 +763,11 @@ enum FirmwareCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Download (capture) firmware from the vendor HSM without flashing,
-    /// using an emulated device from a dumped SE key. Writes the OSU and (if
-    /// present) the final-firmware APDU streams, plus the update plan, into a
-    /// directory. The device's reported version selects which update the
-    /// catalog offers, so set `[device] get_version` in the key file to match
-    /// the step (e.g. a 1.3.1 report yields the 1.3.1->1.4.2 OSU).
+    /// Capture firmware on an emulated device or explicitly install one
+    /// component on the selected device while logging the wire traffic.
     Download {
-        /// Dumped SE key file to emulate the device from (omit to use the
-        /// connected device, e.g. with --tcp).
-        #[arg(long)]
-        device_key: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        mode: DownloadMode,
         /// OS updater to use instead of the latest (e.g. 1.4.2-osu-hidden).
         #[arg(long)]
         osu: Option<String>,
@@ -751,25 +777,20 @@ enum FirmwareCmd {
         /// Directory to write the captured streams and plan into.
         #[arg(long)]
         out: std::path::PathBuf,
-        /// Override the emulated device's GET_VERSION response (hex, no status
-        /// word): present a different state, e.g. the post-OSU "1.4.2-osu"
-        /// updater, so the final firmware can be fetched.
-        #[arg(long)]
-        as_version: Option<String>,
         /// Fetch one explicit catalog component instead of resolving the plan:
         /// the firmware script name. Requires --firmware-key and --perso.
-        #[arg(long, requires = "firmware_key", requires = "perso")]
+        #[arg(long, requires_all = ["firmware_key", "perso"], conflicts_with_all = ["osu", "step"])]
         firmware: Option<String>,
-        #[arg(long)]
+        #[arg(long, requires = "firmware")]
         firmware_key: Option<String>,
-        #[arg(long)]
+        #[arg(long, requires = "firmware")]
         perso: Option<String>,
         /// Target id (hex) for an explicit --firmware fetch (default: the
         /// device's reported one).
-        #[arg(long)]
+        #[arg(long, requires = "firmware")]
         target_id: Option<String>,
         /// Output basename for an explicit --firmware fetch (default: derived).
-        #[arg(long)]
+        #[arg(long, requires = "firmware")]
         label: Option<String>,
     },
     /// Version compatibility table from the manager API, as CSV: one line
@@ -1295,18 +1316,89 @@ fn write_log(dev: &Device<Link>, path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep reconnects on the same transport. USB paths may change during a
+/// reboot, so prefer a nonempty serial when one was present initially.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+enum DeviceIdentity {
+    Usb {
+        path: String,
+        serial: Option<String>,
+        model: Option<lsdk::model::DeviceModel>,
+    },
+    Tcp(String),
+}
+
+impl DeviceIdentity {
+    fn of(cli: &Cli, device: &Device<Link>) -> Self {
+        match device.transport() {
+            Link::Hid(t) => Self::usb(t.info()),
+            Link::Tcp(_) => Self::Tcp(cli.tcp.clone().expect("TCP endpoint")),
+            Link::Keyfile(_) => unreachable!("emulated devices do not reconnect"),
+        }
+    }
+
+    fn usb(info: &HidDeviceInfo) -> Self {
+        Self::Usb {
+            path: info.path.clone(),
+            serial: info.serial.clone().filter(|s| !s.trim().is_empty()),
+            model: info.model,
+        }
+    }
+
+    fn check(&self, other: &Self) -> Result<()> {
+        let same = match (self, other) {
+            (Self::Tcp(a), Self::Tcp(b)) => a == b,
+            (
+                Self::Usb {
+                    path,
+                    serial,
+                    model,
+                },
+                Self::Usb {
+                    path: p,
+                    serial: s,
+                    model: m,
+                },
+            ) => {
+                let matches_id = match serial {
+                    Some(_) => serial == s,
+                    None => path == p,
+                };
+                matches_id && (model.is_none() || m.is_none() || model == m)
+            }
+            _ => false,
+        };
+        if same {
+            Ok(())
+        } else {
+            Err(Error::InvalidInput(
+                "device changed, refusing to continue".into(),
+            ))
+        }
+    }
+}
+
+fn select_device(mut list: Vec<HidDeviceInfo>, path: Option<&str>) -> Result<HidDeviceInfo> {
+    if let Some(path) = path {
+        list.retain(|d| d.path == path);
+    }
+    match list.len() {
+        0 => Err(Error::NoDevice),
+        1 => Ok(list.remove(0)),
+        _ => Err(Error::InvalidInput(
+            "multiple devices connected, select one with --device (see lsdk list)".into(),
+        )),
+    }
+}
+
 fn open(cli: &Cli) -> Result<Device<Link>> {
     if let Some(addr) = &cli.tcp {
         let t = TcpTransport::connect(addr.as_str())?;
+        t.set_timeout(Some(Duration::from_secs(cli.tcp_timeout)))?;
         apdu_log::note(format_args!("connected to {addr} (tcp)"));
         return Ok(Device::new(Link::Tcp(t)));
     }
-    let list = HidTransport::list()?;
-    let info = match &cli.device {
-        Some(path) => list.into_iter().find(|d| &d.path == path),
-        None => list.into_iter().next(),
-    }
-    .ok_or(Error::NoDevice)?;
+    let info = select_device(HidTransport::list()?, cli.device.as_deref())?;
     #[cfg(target_os = "linux")]
     let t = if cli.usbfs {
         HidTransport::open_usbfs(&info)?
@@ -1331,11 +1423,15 @@ fn open(cli: &Cli) -> Result<Device<Link>> {
 
 /// Reopen the device the way `open` does (USB, or `--tcp`), retrying until
 /// `wait` elapses: it reboots between firmware update steps.
-fn reopen(cli: &Cli, wait: Duration) -> Result<Device<Link>> {
+fn reopen(cli: &Cli, expected: &DeviceIdentity, wait: Duration) -> Result<Device<Link>> {
     let start = std::time::Instant::now();
     loop {
         match open(cli) {
-            Ok(d) => return Ok(d),
+            Ok(d) => {
+                expected.check(&DeviceIdentity::of(cli, &d))?;
+                return Ok(d);
+            }
+            Err(e @ Error::InvalidInput(_)) => return Err(e),
             Err(e) if start.elapsed() > wait => return Err(e),
             Err(_) => std::thread::sleep(Duration::from_millis(500)),
         }
@@ -1350,7 +1446,9 @@ async fn serve(cli: &Cli, listen: &str) -> Result<()> {
         .local_addr()
         .map_err(|e| Error::Transport(e.to_string()))?;
     // Opened up front so a missing device shows now, not at the first client.
-    let mut dev = Some(open(cli)?);
+    let first = open(cli)?;
+    let expected = DeviceIdentity::of(cli, &first);
+    let mut dev = Some(first);
     eprintln!("> serving the device on {local} (Speculos APDU protocol), ctrl-c to stop");
     if !local.ip().is_loopback() {
         eprintln!(
@@ -1369,26 +1467,22 @@ async fn serve(cli: &Cli, listen: &str) -> Result<()> {
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "?".into());
+        let timeout = Some(Duration::from_secs(cli.tcp_timeout));
+        stream
+            .set_read_timeout(timeout)
+            .and_then(|()| stream.set_write_timeout(timeout))
+            .map_err(|e| Error::Transport(e.to_string()))?;
         let _ = stream.set_nodelay(true);
         eprintln!("> {peer} connected");
         apdu_log::note(format_args!("serve: {peer} connected"));
         let r = lsdk::transport::tcp::serve(stream, async |apdu: &[u8]| {
             let d = match &dev {
                 Some(d) => d,
-                None => dev.insert(reopen(cli, Duration::from_secs(10))?),
+                None => dev.insert(reopen(cli, &expected, Duration::from_secs(10))?),
             };
-            match d.exchange_raw(apdu).await {
-                // The device went away, most likely re-enumerating after an
-                // app was opened or closed: the APDU did not get through, so
-                // reopen it and send it again.
-                Err(e @ (Error::Disconnected | Error::Transport(_))) => {
-                    dev = None;
-                    eprintln!("> device lost ({e}), reopening...");
-                    let d = dev.insert(reopen(cli, Duration::from_secs(10))?);
-                    d.exchange_raw(apdu).await
-                }
-                r => r,
-            }
+            // A lost reply does not imply that sending the command failed.
+            // Drop this client. Only a new request can initiate another APDU.
+            d.exchange_raw(apdu).await
         })
         .await;
         match r {
@@ -1399,8 +1493,9 @@ async fn serve(cli: &Cli, listen: &str) -> Result<()> {
                 // an unknown state.
                 if matches!(
                     e,
-                    Error::Disconnected | Error::Transport(_) | Error::NoDevice
+                    Error::Disconnected | Error::Transport(_) | Error::Timeout | Error::NoDevice
                 ) {
+                    eprintln!("> command outcome unknown, check the device before retrying");
                     dev = None;
                 }
             }
@@ -2148,17 +2243,22 @@ async fn run(cli: Cli) -> Result<()> {
             eprintln!(
                 "> onboarding (no confirmation on a wiped device); it can take a few minutes: keep it plugged in"
             );
-            match open(&cli)?
-                .onboard(id, pin, prefix, passphrase, words)
-                .await
-            {
+            let d = open(&cli)?;
+            let expected = DeviceIdentity::of(&cli, &d);
+            match d.onboard(id, pin, prefix, passphrase, words).await {
                 Ok(()) => {}
                 // The device re-enumerates once the PIN is entered, while it
                 // derives the seed: reopen it and collect its answer.
-                Err(Error::Disconnected | Error::Transport(_)) => {
+                Err(Error::Disconnected | Error::Transport(_))
+                    if matches!(expected, DeviceIdentity::Usb { .. }) =>
+                {
+                    drop(d);
                     eprintln!("> device re-enumerated, waiting for it to finish processing...");
                     std::thread::sleep(Duration::from_secs(1));
-                    let t = HidTransport::wait_and_open(Duration::from_secs(120))?;
+                    let d = reopen(&cli, &expected, Duration::from_secs(120))?;
+                    let Link::Hid(t) = d.transport() else {
+                        unreachable!()
+                    };
                     let raw = t.read_pending_response(Duration::from_secs(180))?;
                     let r = lsdk::Response::from_raw(raw)?;
                     match r.sw {
@@ -2166,6 +2266,11 @@ async fn run(cli: Cli) -> Result<()> {
                         sw if sw.is_refused() => return Err(Error::UserRefused),
                         sw => return Err(sw.into()),
                     }
+                }
+                Err(e @ (Error::Transport(_) | Error::Disconnected | Error::Timeout)) => {
+                    return Err(Error::App(format!(
+                        "onboarding outcome unknown ({e}), verify the device before retrying"
+                    )));
                 }
                 Err(e) => return Err(e),
             }
@@ -2580,29 +2685,14 @@ async fn run(cli: Cli) -> Result<()> {
             }
             AppCmd::Download {
                 name,
-                device_key,
-                as_version,
+                mode,
                 out,
                 label,
             } => {
                 std::fs::create_dir_all(out)
                     .map_err(|e| Error::App(format!("{}: {e}", out.display())))?;
-                let dev = match device_key {
-                    Some(path) => {
-                        let mut t = lsdk::transport::keyfile::KeyFileTransport::open(path)?;
-                        if let Some(v) = as_version {
-                            let raw = hex::decode(v.trim_start_matches("0x"))
-                                .map_err(|e| Error::InvalidInput(format!("--as-version: {e}")))?;
-                            t.set_get_version(raw);
-                        }
-                        apdu_log::note(format_args!("emulating a device from {}", path.display()));
-                        Device::new(Link::Keyfile(Box::new(t)))
-                    }
-                    None => open(&cli)?,
-                };
-                // Emulated device logs its own decrypted trace; a real device is
-                // captured through apdu_log (wire only) and actually installs.
-                let emulated = device_key.is_some();
+                let dev = mode.open(&cli)?;
+                let emulated = !mode.install;
                 let os = dev.get_version().await?;
                 let apps = manager.catalog(&os).await?;
                 let app = apps
@@ -2763,10 +2853,11 @@ async fn run(cli: Cli) -> Result<()> {
             manager
                 .flash_mcu_version(&d, version, kind, &mut progress)
                 .await?;
+            let expected = DeviceIdentity::of(&cli, &d);
             drop(d);
-            eprintln!("> flashed, waiting for the device to restart...");
+            eprintln!("> transfer sent, waiting for the device to restart...");
             std::thread::sleep(Duration::from_secs(5));
-            let d = reopen(&cli, Duration::from_secs(120))?;
+            let d = reopen(&cli, &expected, Duration::from_secs(120))?;
             let os = d.get_version().await?;
             println!(
                 "device: {}{} (MCU {}, bootloader {})",
@@ -2835,11 +2926,10 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Firmware {
             cmd:
                 FirmwareCmd::Download {
-                    device_key,
+                    mode,
                     osu,
                     step,
                     out,
-                    as_version,
                     firmware,
                     firmware_key,
                     perso,
@@ -2847,24 +2937,15 @@ async fn run(cli: Cli) -> Result<()> {
                     label,
                 },
         } => {
+            if mode.install && matches!(step, DownloadStep::Both) {
+                return Err(Error::InvalidInput(
+                    "--install accepts a single step. Use firmware update for a full update".into(),
+                ));
+            }
             std::fs::create_dir_all(out)
                 .map_err(|e| Error::App(format!("{}: {e}", out.display())))?;
-            let dev = match device_key {
-                Some(path) => {
-                    let mut t = lsdk::transport::keyfile::KeyFileTransport::open(path)?;
-                    if let Some(v) = as_version {
-                        let raw = hex::decode(v.trim_start_matches("0x"))
-                            .map_err(|e| Error::InvalidInput(format!("--as-version: {e}")))?;
-                        t.set_get_version(raw);
-                    }
-                    apdu_log::note(format_args!("emulating a device from {}", path.display()));
-                    Device::new(Link::Keyfile(Box::new(t)))
-                }
-                None => open(&cli)?,
-            };
-            // Emulated device logs a decrypted trace itself; a real device is
-            // captured through apdu_log (wire only).
-            let emulated = device_key.is_some();
+            let dev = mode.open(&cli)?;
+            let emulated = !mode.install;
             let os = dev.get_version().await?;
 
             // Explicit single component: download exactly this firmware,
@@ -2876,6 +2957,11 @@ async fn run(cli: Cli) -> Result<()> {
                         .map_err(|e| Error::InvalidInput(format!("--target-id: {e}")))?,
                     None => os.target_id,
                 };
+                if mode.install && tid != os.target_id {
+                    return Err(Error::InvalidInput(
+                        "target id differs from the connected device".into(),
+                    ));
+                }
                 let base = label
                     .clone()
                     .unwrap_or_else(|| fw.rsplit('/').next().unwrap_or("firmware").to_string());
@@ -2917,6 +3003,12 @@ async fn run(cli: Cli) -> Result<()> {
             let want_osu = matches!(step, DownloadStep::Osu | DownloadStep::Both);
             let want_final = matches!(step, DownloadStep::Final | DownloadStep::Both);
 
+            if mode.install && (want_osu == os.is_osu) {
+                return Err(Error::InvalidInput(
+                    "choose the OSU step on the dashboard and the final step in the OS updater"
+                        .into(),
+                ));
+            }
             if want_osu {
                 let log = out.join("osu.log");
                 if !emulated {
@@ -2980,6 +3072,11 @@ async fn run(cli: Cli) -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::Firmware {
+            cmd: FirmwareCmd::Check { osu },
+        } => {
+            check_update(&manager, &open(&cli)?, osu.as_deref()).await?;
+        }
         Cmd::Firmware { cmd } => {
             if let FirmwareCmd::Update { log: Some(p), .. } | FirmwareCmd::Repair { log: Some(p) } =
                 cmd
@@ -2988,6 +3085,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let d = open(&cli)?;
             let os = d.get_version().await?;
+            let expected = DeviceIdentity::of(&cli, &d);
             // An update interrupted in bootloader mode resumes from its saved
             // plan: old bootloaders don't report the target firmware.
             let pending_path = config_dir().join("pending-update.json");
@@ -3007,7 +3105,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(p)
             } else if os.is_bootloader || matches!(cmd, FirmwareCmd::Repair { .. }) {
                 drop(d);
-                repair_loop(&cli, &manager).await?;
+                repair_loop(&cli, &manager, &expected).await?;
                 return Ok(());
             } else {
                 let osu = match cmd {
@@ -3122,12 +3220,13 @@ async fn run(cli: Cli) -> Result<()> {
                     // Each new state seen is logged, so waits are visible.
                     async fn state(
                         cli: &Cli,
+                        expected: &DeviceIdentity,
                         wait: Duration,
                     ) -> Result<(Device<Link>, lsdk::os::OsVersion)> {
                         static LAST: std::sync::Mutex<String> =
                             std::sync::Mutex::new(String::new());
                         // A TCP connect failure counts as "not there yet".
-                        let d = reopen(cli, wait).map_err(|e| match e {
+                        let d = reopen(cli, expected, wait).map_err(|e| match e {
                             Error::Transport(_) => Error::NoDevice,
                             e => e,
                         })?;
@@ -3171,11 +3270,12 @@ async fn run(cli: Cli) -> Result<()> {
                                     "the device never entered bootloader mode".into(),
                                 ));
                             }
-                            let (d, os) = match state(&cli, Duration::from_secs(60)).await {
-                                Ok(x) => x,
-                                Err(Error::NoDevice) => continue,
-                                Err(e) => return Err(e),
-                            };
+                            let (d, os) =
+                                match state(&cli, &expected, Duration::from_secs(60)).await {
+                                    Ok(x) => x,
+                                    Err(Error::NoDevice) => continue,
+                                    Err(e) => return Err(e),
+                                };
                             if os.is_bootloader {
                                 apdu_log::note(format_args!("step: flash the MCU"));
                                 let kind = manager.flash_mcu(&d, &u, &mut progress).await?;
@@ -3216,7 +3316,7 @@ async fn run(cli: Cli) -> Result<()> {
                                         .into(),
                                 ));
                             }
-                            match state(&cli, Duration::from_secs(60)).await {
+                            match state(&cli, &expected, Duration::from_secs(60)).await {
                                 Ok((d, os)) if os.is_osu => break d,
                                 Ok((_, os)) if os.is_bootloader => {
                                     return Err(Error::App(
@@ -3567,10 +3667,24 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Read-only by construction. This path never accesses a pending plan.
+async fn check_update<T: lsdk::Transport>(
+    manager: &Manager,
+    d: &Device<T>,
+    osu: Option<&str>,
+) -> Result<()> {
+    let os = d.get_version().await?;
+    match manager.firmware_update_via(&os, osu).await? {
+        Some(update) => print(&update),
+        None => println!("firmware {} is up to date", os.se_version),
+    }
+    Ok(())
+}
+
 /// Flash MCU / bootloader while the device stays in bootloader mode.
-async fn repair_loop(cli: &Cli, manager: &Manager) -> Result<()> {
+async fn repair_loop(cli: &Cli, manager: &Manager, expected: &DeviceIdentity) -> Result<()> {
     for _ in 0..6 {
-        let d = reopen(cli, Duration::from_secs(300))?;
+        let d = reopen(cli, expected, Duration::from_secs(300))?;
         let os = d.get_version().await?;
         if !os.is_bootloader {
             println!(
@@ -4271,6 +4385,101 @@ fn main() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[tokio::test]
+    async fn bootloader_check_only_reads_the_version() {
+        let transport = lsdk::transport::mock::MockTransport::new()
+            .expect("e001000000", "0100000103302e37080030009000");
+        let device = Device::new(&transport);
+        let err = check_update(&Manager::default(), &device, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("bootloader"));
+        assert_eq!(transport.sent(), [vec![0xe0, 1, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn download_requires_explicit_transport() {
+        let parse = |s: &str| Cli::try_parse_from(s.split_whitespace());
+        for base in [
+            "lsdk app download Bitcoin",
+            "lsdk firmware download --out dir",
+        ] {
+            for invalid in [
+                "",
+                " --tcp localhost:9999",
+                " --install --device-key file",
+                " --install --as-version 00",
+                " --device-key file --device usb",
+                " --device-key file --tcp localhost:9999",
+            ] {
+                assert!(
+                    parse(&format!("{base}{invalid}")).is_err(),
+                    "{base}{invalid}"
+                );
+            }
+            let capture = parse(&format!("{base} --device-key file --as-version 00")).unwrap();
+            let live = parse(&format!("{base} --install --tcp localhost:9999")).unwrap();
+            for (cli, install) in [(capture, false), (live, true)] {
+                let mode = match cli.cmd {
+                    Cmd::App {
+                        cmd: AppCmd::Download { mode, .. },
+                    }
+                    | Cmd::Firmware {
+                        cmd: FirmwareCmd::Download { mode, .. },
+                    } => mode,
+                    _ => unreachable!(),
+                };
+                assert_eq!(mode.install, install);
+                assert_eq!(mode.device_key.is_none(), install);
+            }
+        }
+        assert!(parse("lsdk firmware download --out dir --install --perso p").is_err());
+        assert!(parse("lsdk firmware download --out dir --device-key file --firmware fw --firmware-key k --perso p").is_ok());
+        assert!(parse("lsdk --tcp-timeout 0 info").is_err());
+        assert!(parse("lsdk --device usb --tcp host:9999 info").is_err());
+    }
+
+    #[test]
+    fn reconnect_rejects_another_device() {
+        let usb = |path: &str, serial: &str| HidDeviceInfo {
+            path: path.into(),
+            vendor_id: 1,
+            product_id: 1,
+            model: None,
+            product: None,
+            serial: Some(serial.into()),
+            bootloader: false,
+            legacy: false,
+        };
+        let first = usb("a", "one");
+        let second = usb("b", "two");
+        let list = vec![second.clone(), first.clone()];
+        assert!(select_device(list.clone(), None).is_err());
+        let selected = select_device(list, Some("a")).unwrap();
+        let expected = DeviceIdentity::usb(&selected);
+        assert!(expected.check(&DeviceIdentity::usb(&second)).is_err());
+        assert!(
+            expected
+                .check(&DeviceIdentity::usb(&usb("a", "two")))
+                .is_err()
+        );
+        assert!(
+            expected
+                .check(&DeviceIdentity::usb(&usb("b", "one")))
+                .is_ok()
+        );
+        assert!(
+            expected
+                .check(&DeviceIdentity::Tcp("host:99".into()))
+                .is_err()
+        );
+        assert!(
+            DeviceIdentity::usb(&usb("a", ""))
+                .check(&DeviceIdentity::usb(&usb("b", "")))
+                .is_err()
+        );
+    }
 
     #[test]
     fn console_parsing() {
