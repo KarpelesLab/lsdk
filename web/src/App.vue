@@ -4,6 +4,7 @@ import { state, boot, connect, disconnect, reconnect, cancel, log, errorText } f
 import DeviceTab from './components/DeviceTab.vue'
 import AppsTab from './components/AppsTab.vue'
 import FirmwareTab from './components/FirmwareTab.vue'
+import RecoverPanel from './components/advanced/RecoverPanel.vue'
 import AdvancedTab from './components/AdvancedTab.vue'
 import Hw1Tab from './components/Hw1Tab.vue'
 import ActivityLog from './components/ActivityLog.vue'
@@ -104,6 +105,10 @@ onMounted(() => boot().catch((e) => { error.value = errorText(e); log('error', e
           </KeepAlive>
         </template>
       </template>
+      <details v-if="state.ready && !state.device" class="panel" style="margin-top:16px">
+        <summary>Verify a Recover backup without a device</summary>
+        <RecoverPanel />
+      </details>
     </section>
     <BootloaderModal />
     <aside class="side">
