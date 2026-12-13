@@ -1,51 +1,43 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { state, run, hsmEvent, log, errorText, waitDevice, flashWhileBootloader, finishBootloaderUpdate, finishFirmwareUpdate, needsFinalInstall, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
+import { state, run, log, errorText, finishBootloaderUpdate, startFirmwareUpdate, rememberPlan, discardPlan, needsFinalInstall, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
 import { renderMarkdown } from '../lib/markdown.js'
 
 const error = ref(null)
-const update = ref(undefined) // undefined: not checked, null: up to date
-const phase = computed({ get: () => state.fwPhase, set: (v) => { state.fwPhase = v } })
+const upToDate = ref(false)
+const update = computed(() => state.fwPlan?.update)
+const phase = computed(() => state.fwPhase)
 const v = computed(() => state.info?.version)
 const needsFinal = computed(() => needsFinalInstall(update.value))
 const notesHtml = computed(() => renderMarkdown(update.value?.osu?.notes))
+const disabled = computed(() => !state.connected || state.busy || state.probing || phase.value)
+const action = computed(() => {
+  if (!state.fwPlan?.started) return 'Update firmware'
+  return v.value?.isOsu || v.value?.isBootloader ? 'Resume update' : 'Verify result'
+})
 
 async function guard(fn) {
   error.value = null
-  try { await fn() } catch (e) { error.value = errorText(e); phase.value = null }
+  try { await fn() } catch (e) { error.value = errorText(e) }
 }
 
 const check = () => guard(async () => {
-  update.value = await run('check firmware', (d) => d.checkFirmware())
-  log('info', update.value ? `firmware ${update.value.final.name} available` : 'firmware is up to date')
+  upToDate.value = false
+  discardPlan()
+  const u = await run('check firmware', (d) => d.checkFirmware())
+  if (u) rememberPlan(u)
+  else if (v.value?.isOsu) throw new Error('the updater is still running, no matching plan was found')
+  else upToDate.value = true
+  log('info', u ? `firmware ${u.final.name} available` : 'firmware is up to date')
 })
 
 const start = () => guard(async () => {
   const u = update.value
-  if (!confirm(`Update the firmware to ${u.final.name}? Keep the device plugged in until it is done. Make sure you have your recovery phrase.`)) return
-  if (!v.value?.isOsu && !v.value?.isBootloader) {
-    phase.value = 'osu'
-    await run('install OS updater', async (d) => {
-      state.prompt = 'Allow the secure connection, then confirm the update on the device'
-      await d.installOsu(u, hsmEvent)
-    }, { retryOnDisconnect: false }).catch((e) => {
-      if (e?.kind !== 'Disconnected') throw e
-    })
-    log('ok', 'OS updater installed, the device restarts')
-    await waitDevice('reboot')
-  } else if (v.value?.isOsu) {
-    log('info', `the device runs the OS updater: continuing the update to ${u.final.name}`)
-  }
-  // Devices that enter bootloader mode by themselves; otherwise
-  // finishFirmwareUpdate asks for it (Nano S).
-  if (!u.shouldFlashMcu) await flashWhileBootloader(u)
-  await finishFirmwareUpdate(u)
-  phase.value = 'done'
-  update.value = undefined
-  log('ok', `firmware is now ${state.info?.version?.seVersion ?? state.info?.app?.version ?? 'updated'}`)
+  if (action.value !== 'Verify result' &&
+      !confirm(`${action.value} to ${u.final.name} on the same device? Keep it plugged in until instructed and have your recovery phrase ready.`)) return
+  await startFirmwareUpdate()
 })
 
-// The device restarted in bootloader mode again: its OS cannot start.
 const stuck = ref(false)
 const finish = (force = false) => guard(async () => {
   stuck.value = (await finishBootloaderUpdate({ force })) === 'stuck'
@@ -54,7 +46,7 @@ const finish = (force = false) => guard(async () => {
 
 <template>
   <div class="grid">
-    <p v-if="error" class="error">{{ error }}</p>
+    <p v-if="error || state.fwError" class="error">{{ error || state.fwError }}</p>
     <div class="panel">
       <div class="row">
         <div>
@@ -62,12 +54,12 @@ const finish = (force = false) => guard(async () => {
           <p class="muted small-text" style="margin:0">Current: <span class="mono">{{ v?.seVersion || v?.rawVersion || 'unknown' }}</span> · MCU <span class="mono">{{ v?.mcuSephVersion || '—' }}</span></p>
         </div>
         <div class="spacer"></div>
-        <button :disabled="!!state.busy || !v || v.isBootloader" @click="check">Check for updates</button>
+        <button :disabled="!!disabled || !!state.fwPlan || !v || v.isBootloader" @click="check">Check for updates</button>
       </div>
-      <p v-if="!v" class="note">Quit the running app first (Device tab).</p>
+      <p v-if="state.connected && !v && !state.probing" class="note">Unlock the device or quit the running app on the Device tab.</p>
     </div>
 
-    <div v-if="v?.isBootloader && !phase" class="panel">
+    <div v-if="v?.isBootloader && !phase && !update" class="panel">
       <div class="row">
         <div>
           <h2>Device in bootloader mode</h2>
@@ -88,18 +80,26 @@ const finish = (force = false) => guard(async () => {
       <p class="muted small-text" style="margin:0">The device runs the OS updater: a firmware update is in progress. <b>Check for updates</b>, then <b>Update firmware</b> to finish it.</p>
     </div>
 
-    <div v-if="update === null" class="panel"><span class="badge ok">✓ up to date</span></div>
+    <div v-if="upToDate" class="panel"><span class="badge ok">✓ up to date</span></div>
 
     <div v-if="update" class="panel">
       <div class="row">
-        <h2>{{ update.final.displayName || update.final.name }} available</h2>
+        <h2>Target {{ update.final.display_name || update.final.name }}</h2>
         <span v-if="update.shouldFlashMcu" class="badge warn">MCU update needed</span>
         <div class="spacer"></div>
-        <button class="primary" :disabled="!!state.busy || !!phase" @click="start">Update firmware</button>
+        <button :disabled="!!phase" @click="discardPlan(); error = null">Discard plan</button>
+        <button class="primary" :disabled="!!disabled" @click="start">{{ action }}</button>
       </div>
+      <dl class="kv">
+        <dt>Device</dt><dd>{{ state.fwPlan.model }} · from {{ state.fwPlan.from }}</dd>
+        <dt>Last observed</dt><dd>{{ state.fwVerified }}</dd>
+        <dt>Updater hash</dt><dd>{{ update.expectedHash || 'Unavailable' }}</dd>
+      </dl>
+      <p v-if="update.expectedHash" class="note">Compare this hash with the one shown on your device. Reject the update if they differ.</p>
+      <p class="small-text muted">This plan stays in this tab until you discard it or reload. Discarding it cannot undo a device change.</p>
       <ol class="steps small-text">
         <li v-if="!v?.isOsu" :class="{ on: phase === 'osu' }">Install the OS updater (confirm on the device)</li>
-        <li :class="{ on: phase === 'reboot' }">The device restarts; this page reconnects automatically</li>
+        <li :class="{ on: phase === 'reboot' }">Reconnect the same device after each restart</li>
         <li v-if="update.shouldFlashMcu" :class="{ on: phase === 'enterBootloader' || phase === 'mcu' }">Flash the MCU from bootloader mode</li>
         <li v-if="needsFinal" :class="{ on: phase === 'final' }">Install firmware {{ update.final.name }} from the OS updater (the device shows "Update")</li>
       </ol>
@@ -117,7 +117,7 @@ const finish = (force = false) => guard(async () => {
       <div v-if="update.osu.notes" class="notes md" v-html="notesHtml"></div>
     </div>
 
-    <div v-if="phase === 'done'" class="panel"><span class="badge ok">✓ update finished</span></div>
+    <div v-if="state.fwResult" class="panel"><span class="badge ok">✓ Verified firmware {{ state.fwResult }}</span></div>
   </div>
 </template>
 

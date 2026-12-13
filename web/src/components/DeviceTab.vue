@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { state, run, refreshInfo, hsmEvent, log, errorText, quitApp, isDashboard } from '../lib/store.js'
 import DeviceSettings from './DeviceSettings.vue'
 
@@ -40,6 +40,7 @@ const readName = () => guard(async () => {
 const offline = ref(null)
 const extraKeys = ref(localStorage.getItem('lsdk.issuerKeys') || '')
 const onlyTheseKeys = ref(localStorage.getItem('lsdk.issuerKeysOnly') === '1')
+watch([extraKeys, onlyTheseKeys], () => { offline.value = null }, { flush: 'sync' })
 const checkOffline = () => guard(async () => {
   offline.value = null
   try {
@@ -47,6 +48,7 @@ const checkOffline = () => guard(async () => {
     localStorage.setItem('lsdk.issuerKeysOnly', onlyTheseKeys.value ? '1' : '0')
   } catch { /* private mode */ }
   const keys = extraKeys.value.split(/\s+/).filter(Boolean)
+  if (onlyTheseKeys.value && !keys.length) throw new Error('provide at least one trusted issuer key')
   // The custom CA key (if saved) avoids the insecure-connection prompt.
   let caKey = null
   try { caKey = localStorage.getItem('lsdk.caKey') || null } catch { /* none */ }
@@ -143,16 +145,15 @@ const quit = () => guard(quitApp)
         </div>
 
         <p class="note small-text">
-          <b>What this does not prove:</b> a successful check shows the secure element is authentic and its firmware
-          unmodified. It cannot detect extra hardware placed in the device (a spy implant, a modified screen, USB or
-          Bluetooth chip...) next to a genuine secure element. Only a device bought directly from the manufacturer
-          guarantees nothing was added.
+          Attestation cannot detect additional hardware, a modified screen or changes to the USB or Bluetooth circuitry.
+          Check the origin and physical condition of your device separately.
         </p>
 
         <h3>Offline genuine check</h3>
         <p class="muted small-text">
-          Verifies the device attestation locally, without contacting the vendor: the device certificate must be
-          signed by a known issuer key, and the device must sign a fresh challenge with the certified key.
+          The offline check verifies the certificate against the pinned vendor issuer and any extra keys you trust,
+          then checks possession of the certified key with a fresh challenge. It performs no independent firmware
+          measurement. A virtual device with a key certified by a custom issuer can pass.
           Without a saved custom CA key, the device will warn about an <b>insecure manager connection</b>: that's
           expected, nothing is installed.
         </p>
@@ -163,8 +164,8 @@ const quit = () => guard(quitApp)
         </div>
         <details style="margin-top:8px">
           <summary class="muted small-text">Trusted issuer keys</summary>
-          <textarea v-model="extraKeys" rows="2" placeholder="04… (uncompressed hex, one per line)" style="margin-top:6px"></textarea>
-          <label class="small-text"><input v-model="onlyTheseKeys" type="checkbox" /> Only trust these keys (ignore the pinned vendor key)</label>
+          <textarea v-model="extraKeys" :disabled="!!state.busy" rows="2" placeholder="04… (uncompressed hex, one per line)" style="margin-top:6px"></textarea>
+          <label class="small-text"><input v-model="onlyTheseKeys" :disabled="!!state.busy" type="checkbox" /> Only trust these keys (ignore the pinned vendor key)</label>
         </details>
         <dl v-if="offline" class="kv" style="margin-top:10px">
           <dt>Issuer</dt><dd>{{ offline.issuer || 'no known issuer key matches' }}</dd>

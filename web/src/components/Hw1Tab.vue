@@ -1,6 +1,6 @@
 <script setup>
-import { ref, reactive, computed } from 'vue'
-import { state, run, log, errorText, refreshInfo, reconnect, connect } from '../lib/store.js'
+import { ref, reactive, computed, watch } from 'vue'
+import { state, run, log, errorText, refreshInfo, waitDevice } from '../lib/store.js'
 import { Hw1TxSigner } from '../pkg/lsdk.js'
 
 const error = ref(null)
@@ -11,7 +11,7 @@ const setUp = computed(() => !!hw1.value?.setUp)
 // screen: the PIN is typed on the computer).
 const pin = ref('')
 
-const setup = reactive({ pin: '1111', mode: 'generate', words: '', passphrase: '', testnet: false, ack: false })
+const setup = reactive({ pin: '1111', mode: 'generate', words: '', passphrase: '', legacy: false, testnet: false, ack: false })
 const addr = reactive({ path: "44'/0'/0'/0/0", result: null })
 const msg = reactive({ path: "44'/0'/0'/0/0", text: '', signature: null, address: null })
 const tx = reactive({ inputs: '', to: '', amount: '', fee: '', changePath: "44'/0'/0'/1/0", result: null, summary: null })
@@ -37,8 +37,9 @@ async function unlock(d) {
 
 const doSetup = () => guard(async () => {
   const words = setup.mode === 'restore' ? setup.words.trim().split(/\s+/).join(' ') : null
+  if (words !== null && !words) throw new Error('enter the recovery phrase')
   if (words && !setup.ack) throw new Error('acknowledge that the phrase travels in clear first')
-  const typed = await run('HW.1 setup', (d) => d.hw1Setup(setup.pin, words, setup.passphrase, setup.testnet), { retryOnDisconnect: false })
+  const typed = await run('HW.1 setup', (d) => d.hw1Setup(setup.pin, words, setup.passphrase, setup.testnet, setup.legacy), { retryOnDisconnect: false })
   log('ok', 'HW.1 set up')
   if (typed || !words) log('warn', 'the dongle generated a seed: on the next power-ups it types it as a keyboard until the PIN is entered, have a text editor focused and back it up')
   pin.value = setup.pin
@@ -63,7 +64,7 @@ const signMessage = () => guard(async () => {
     return
   }
   if (c.kind !== 1) throw new Error('only keyboard confirmation is supported')
-  pending.value = { what: 'message' }
+  pending.value = { what: 'message', session: state.session }
 })
 
 function parseInputs() {
@@ -84,15 +85,16 @@ const signTx = () => guard(async () => {
   const r = await run('HW.1 sign transaction', async (d) => { await unlock(d); return signer.step(d) }, { retryOnDisconnect: false })
   if (r.tx) { tx.result = r.tx; return }
   if (r.confirm.kind !== 1) throw new Error('only keyboard confirmation is supported')
-  pending.value = { what: 'tx' }
+  pending.value = { what: 'tx', session: state.session }
 })
 
 // After the power cycles: reconnect to the replugged dongle and finish.
 const finish = () => guard(async () => {
   const c = code.value.trim()
   if (!c) throw new Error('enter the code the dongle typed')
-  state.connected = false
-  await reconnect({ timeout: 60000, exclude: state.device })
+  if (!state.connected || pending.value.session === state.session || !state.device.isLegacy) {
+    throw new Error('replug and select the same dongle first')
+  }
   if (pending.value.what === 'message') {
     msg.signature = await run('HW.1 sign message', (d) => d.hw1SignMessageFinish(c), { retryOnDisconnect: false })
     log('ok', 'message signed')
@@ -103,7 +105,7 @@ const finish = () => guard(async () => {
         return await signer.step(d)
       } catch (e) {
         if (e?.statusCode !== '0x6982') throw e
-        await d.hw1VerifyPin(pin.value)
+        await unlock(d)
         return signer.step(d)
       }
     }, { retryOnDisconnect: false })
@@ -118,48 +120,35 @@ const finish = () => guard(async () => {
 const sat = (n) => `${n} sat (${(n / 1e8).toFixed(8)} BTC)`
 
 // ---- Firmware update (port of the Chrome wallet updater, see btchip_update)
-const upd = reactive({ erase: false, running: false, phase: '', needPick: false, needReplug: false, done: null })
+const upd = reactive({ erase: false, running: false, phase: '', needReplug: false, done: null })
 const bootloader = computed(() => !!state.info?.bootloader)
 const REBOOTS = ['reloadBootloaderFromOs', 'loadBootloaderReloader', 'loadBootloader', 'loadOs']
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-let pickResolve = null
-
-async function waitGone(d, ms) {
-  const until = Date.now() + ms
-  while (d && !d.disconnected && Date.now() < until) await sleep(250)
-}
-
-// Back after a reboot: same USB identity reconnects by itself; the bootloader
-// is a new one the page was never granted: the user must pick it.
-async function waitBack(old, pick) {
-  try {
-    await reconnect({ timeout: pick ? 8000 : 60000, exclude: old })
-    return
-  } catch (e) {
-    if (!pick) throw e
-  }
-  upd.needPick = true
-  await new Promise((resolve) => { pickResolve = resolve })
-  upd.needPick = false
-}
-
-const pickDongle = () => guard(async () => {
-  await connect()
-  pickResolve?.()
-})
+// A keyboard confirmation and a firmware reboot deliberately span USB
+// sessions. Preserve only that workflow, and require re-entry of any PIN.
+watch([pending, () => upd.running], () => {
+  state.hw1Pending = !!pending.value || upd.running
+}, { flush: 'sync' })
+watch(() => state.session, () => {
+  pin.value = code.value = setup.pin = setup.words = setup.passphrase = ''
+  setup.ack = false
+  addr.result = msg.signature = tx.result = null
+  if (!pending.value) msg.address = tx.summary = null
+}, { flush: 'sync' })
 
 // 3 wrong PINs, replugging after each (the dongle halts until then).
-async function eraseDongle() {
+async function eraseDongle(version) {
   for (let i = 0; i < 4; i++) {
     const info = await run('update: check the PIN state', (d) => d.hw1Info(), { retryOnDisconnect: false })
+    if (info.firmware.version !== version) throw new Error('dongle firmware changed during erase')
     if (!info.setUp) { log('ok', 'the dongle is erased'); return }
-    const old = state.device
+    if (i === 3) break
     const wrong = String(Math.floor(Math.random() * 100)).padStart(2, '0') // never a valid PIN
-    await run('update: erase (wrong PIN)', (d) => d.hw1VerifyPin(wrong), { retryOnDisconnect: false }).catch(() => {})
+    await run('update: erase (wrong PIN)', (d) => d.hw1VerifyPin(wrong)).catch((e) => {
+      if (!/^wrong PIN/.test(errorText(e)) && e?.statusCode !== '0x6983') throw e
+    })
     log('info', `wrong PIN sent (${info.pinAttempts} attempt(s) were left): replug the dongle`)
     upd.needReplug = true
-    await waitGone(old, 30 * 60000)
-    await reconnect({ timeout: 10 * 60000, exclude: old })
+    await waitDevice('legacy', 10 * 60000, { goneTimeout: 30 * 60000 })
     upd.needReplug = false
   }
   throw new Error('the dongle is still set up after 3 wrong PINs')
@@ -181,24 +170,28 @@ const doUpdate = () => guard(async () => {
         if (step.step === 'upToDate') { upd.done = 'Already on the latest firmware (1.0.4).'; return }
         if (step.step === 'erase') {
           if (!upd.erase) throw new Error('the dongle is set up: updating erases it first. Tick "erase it", with its recovery phrase at hand.')
-          await eraseDongle()
+          const files = plan.steps.map((s) => s.file).filter(Boolean)
+          if (!plan.version || !files.length || !plan.steps.some((s) => s.step === 'reloadBootloaderFromOs')) {
+            throw new Error('cannot erase without a verified update path')
+          }
+          if (!confirm(`Erase this dongle running ${plan.version}? All keys will be lost. Verified scripts include ${files.join(', ')}. Later steps depend on bootloader identification.`)) return
+          await eraseDongle(plan.version)
           next = true
           break
         }
-        const old = state.device
         upd.phase = step.file
-        await run(`update: ${step.file}`, (d) => d.hw1RunStep(step, plan.slow, (i, n) => { state.progress = i / n }), { retryOnDisconnect: false })
+        await run(`update: ${step.file}`, (d) => d.hw1RunStep(step, plan.slow, (i, n) => { state.progress = i / n }), { allowReboot: REBOOTS.includes(step.step) })
         log('ok', `${step.file} sent`)
         if (step.step === 'loadOs') osLoaded = true
         if (step.step === 'initOs') {
+          await refreshInfo()
+          if (hw1.value?.firmware?.version !== '1.0.4') throw new Error('cannot verify firmware 1.0.4')
           upd.done = 'Updated to 1.0.4. Set it up again below.'
-          await refreshInfo().catch(() => {})
           return
         }
         if (REBOOTS.includes(step.step)) {
           log('info', 'the dongle reboots…')
-          await waitGone(old, 15000)
-          await waitBack(old, step.step === 'reloadBootloaderFromOs')
+          await waitDevice('legacy', 10 * 60000)
           next = true
           break
         }
@@ -209,7 +202,7 @@ const doUpdate = () => guard(async () => {
   } finally {
     upd.running = false
     upd.phase = ''
-    upd.needPick = false
+    upd.erase = false
     upd.needReplug = false
   }
 })
@@ -238,12 +231,13 @@ const doUpdate = () => guard(async () => {
       </div>
     </div>
 
-    <div v-if="hw1 || bootloader" class="panel">
+    <div v-if="(hw1 || bootloader || upd.running) && !pending" class="panel">
       <h2>Firmware update</h2>
       <p class="muted small-text" style="margin-top:0">
         To OS 1.0.4, the last release, with Ledger's signed images (fetched from its Chrome wallet repository, each
         file checked against a pinned hash) through the dongle's bootloader. The dongle reboots a few times.
-        A dongle set up on a firmware older than 1.1.0 is erased first.
+        Before any erase, the updater checks the known OS scripts. Bootloader files can only be selected after reading the bootloader ID.
+        Select the same dongle each time its USB identity changes.
       </p>
       <div class="row">
         <span v-if="hw1">Current: <b>{{ hw1.firmware.version }}</b></span>
@@ -254,10 +248,6 @@ const doUpdate = () => guard(async () => {
       </div>
       <p v-if="bootloader && !upd.running" class="small-text">Replug the dongle before resuming if anything was sent to it since it rebooted.</p>
       <div v-if="upd.needReplug" class="confirm-box">Unplug the dongle and plug it back.</div>
-      <div v-if="upd.needPick" class="confirm-box">
-        The dongle rebooted into its bootloader, under a new USB identity:
-        <button class="small primary" @click="pickDongle">Select the dongle</button> and pick it.
-      </div>
       <p v-if="upd.done" class="ok-text">{{ upd.done }}</p>
     </div>
 
@@ -266,12 +256,12 @@ const doUpdate = () => guard(async () => {
       <ol class="small-text">
         <li>Unplug the dongle and open a text editor (ideally on another computer), cursor in it.</li>
         <li>Plug the dongle in: it types a summary of the {{ pending.what === 'tx' ? 'transaction' : 'message' }} and a 4-digit code. Check the summary.</li>
-        <li>Plug it back into this computer and enter the code:</li>
+        <li>Plug it back into this computer, select the same dongle, re-enter your PIN if needed and enter the code.</li>
       </ol>
       <div class="row">
         <input v-model="code" class="mono" style="max-width:8em" inputmode="numeric" autocomplete="off" placeholder="code" />
-        <button class="primary" :disabled="!!state.busy" @click="finish">Continue</button>
-        <button class="small" @click="pending = null">Cancel</button>
+        <button class="primary" :disabled="!!state.busy || !state.connected" @click="finish">Continue</button>
+        <button class="small" :disabled="!!state.busy" @click="pending = null; code = ''">Cancel</button>
       </div>
     </div>
 
@@ -292,19 +282,20 @@ const doUpdate = () => guard(async () => {
         <label style="margin-top:8px">Recovery phrase</label>
         <textarea v-model="setup.words" class="mono" rows="2" spellcheck="false" autocomplete="off"></textarea>
         <label>Passphrase (optional)</label><input v-model="setup.passphrase" autocomplete="off" />
+        <label class="check" style="margin-top:8px"><input v-model="setup.legacy" type="checkbox" /> Reproduce an older lsdk wallet using the original passphrase bytes. Leave off for standard BIP39 normalization.</label>
         <label class="check" style="margin-top:8px"><input v-model="setup.ack" type="checkbox" /> I understand the seed travels in clear over USB, this is a test device</label>
       </template>
       <div class="row" style="margin-top:10px"><button class="primary" :disabled="!!state.busy || (setup.mode === 'restore' && !setup.ack)" @click="doSetup">Set up</button></div>
     </div>
 
-    <template v-if="setUp">
+    <template v-if="setUp && !upd.running">
       <div class="panel">
         <h2>PIN</h2>
         <p class="muted small-text" style="margin-top:0">Sent before each operation. <b>3 wrong PINs erase the dongle</b>; after a wrong one, replug it.</p>
         <input v-model="pin" type="password" class="mono" style="max-width:14em" autocomplete="off" />
       </div>
 
-      <div class="grid cols-2">
+      <div v-if="!pending" class="grid cols-2">
         <div class="panel">
           <h2>Address</h2>
           <label>Path</label><input v-model="addr.path" class="mono" />
@@ -326,7 +317,7 @@ const doUpdate = () => guard(async () => {
         </div>
       </div>
 
-      <div class="panel">
+      <div v-if="!pending" class="panel">
         <h2>Sign a transaction</h2>
         <p class="muted small-text" style="margin-top:0">Legacy P2PKH: one destination, the change goes back to the change path. Nothing is broadcast.</p>
         <label>Inputs, one per line: <span class="mono">RAW_PREVIOUS_TX_HEX:VOUT:PATH</span></label>

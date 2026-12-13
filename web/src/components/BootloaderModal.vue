@@ -1,8 +1,8 @@
 <script setup>
 // Shown on any tab when the connected device is in bootloader mode (an
 // interrupted or ongoing firmware update): offers to finish it right away.
-import { ref, computed } from 'vue'
-import { state, finishBootloaderUpdate, errorText, connect, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
+import { ref, computed, watch } from 'vue'
+import { state, finishBootloaderUpdate, errorText, connect, cancel, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
 
 const running = ref(false)
 const done = ref(false)
@@ -13,9 +13,14 @@ const error = ref(null)
 const v = computed(() => state.info?.version)
 const inBootloader = computed(() => state.connected && v.value?.isBootloader)
 // Another flow (Firmware tab) is already handling it.
-const handledElsewhere = computed(() => !running.value && state.fwPhase && state.fwPhase !== 'done')
+const handledElsewhere = computed(() => state.fwPlan || state.fwPhase)
+watch(() => state.session, () => {
+  done.value = false
+  stuck.value = false
+  error.value = null
+})
 const visible = computed(
-  () => running.value || done.value || (inBootloader.value && !state.bootloaderDismissed && !handledElsewhere.value),
+  () => running.value || done.value || error.value || (inBootloader.value && !state.bootloaderDismissed && !handledElsewhere.value),
 )
 const phaseText = computed(() => {
   if (state.fwPhase === 'restartOs') return `${RESTART_OS}.`
@@ -31,7 +36,7 @@ async function repair(force = false) {
   try {
     const r = await finishBootloaderUpdate({ force })
     stuck.value = r === 'stuck'
-    done.value = r === 'done'
+    done.value = r === 'running'
   } catch (e) {
     error.value = errorText(e)
   } finally {
@@ -57,20 +62,20 @@ function close() {
   <div v-if="visible" class="backdrop" @click.self="close">
     <div class="modal panel" role="dialog" aria-modal="true" aria-labelledby="bl-title">
       <template v-if="done">
-        <h2 id="bl-title">Update finished</h2>
-        <p>Your device is running firmware <span class="mono">{{ v?.seVersion || '' }}</span>. Unlock it to continue.</p>
+        <h2 id="bl-title">Device restarted</h2>
+        <p>Your device is running firmware <span class="mono">{{ v?.seVersion || '' }}</span>. No planned target was available to verify.</p>
         <div class="row"><div class="spacer"></div><button class="primary" @click="close">Close</button></div>
       </template>
       <template v-else>
         <h2 id="bl-title">Finish the firmware update</h2>
-        <p>
+        <p v-if="inBootloader">
           Your {{ state.info?.model || 'device' }} is in <b>bootloader mode</b>: a firmware update
           (<span class="mono">{{ v?.seVersion || 'unknown' }}</span>) may be waiting for its MCU to be updated.
         </p>
-        <p v-if="!stuck && !running">
+        <p v-if="inBootloader && !stuck && !running">
           The bootloader does not tell which MCU the firmware needs, so nothing is flashed from here.
           Click <b>Restart device</b>, then <b>{{ RESTART_OS.toLowerCase() }}</b>: the firmware reports
-          its MCU and the update continues from there.
+          its MCU. Review any pending update on the Firmware tab.
         </p>
         <p v-if="stuck" class="note">
           The device restarted in bootloader mode again: its OS cannot start without an MCU update.
@@ -90,10 +95,11 @@ function close() {
         </div>
         <p v-if="error" class="error">{{ error }}</p>
         <div class="row">
-          <button v-if="!running" @click="close">Later</button>
+          <button v-if="!running" @click="close">Close</button>
+          <button v-else @click="cancel">Stop waiting</button>
           <div class="spacer"></div>
           <button v-if="stuck" :disabled="running || !!state.busy" @click="repair(true)">Flash MCU</button>
-          <button class="primary" :disabled="running || !!state.busy" @click="repair(false)">{{ error || stuck ? 'Restart again' : 'Restart device' }}</button>
+          <button v-if="inBootloader" class="primary" :disabled="running || !!state.busy" @click="repair(false)">{{ error || stuck ? 'Restart again' : 'Restart device' }}</button>
         </div>
       </template>
     </div>

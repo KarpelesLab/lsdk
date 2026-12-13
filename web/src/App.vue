@@ -1,6 +1,6 @@
 <script setup>
 import { ref, onMounted, computed } from 'vue'
-import { state, boot, connect, disconnect, reconnect, log, errorText } from './lib/store.js'
+import { state, boot, connect, disconnect, reconnect, cancel, log, errorText } from './lib/store.js'
 import DeviceTab from './components/DeviceTab.vue'
 import AppsTab from './components/AppsTab.vue'
 import FirmwareTab from './components/FirmwareTab.vue'
@@ -56,9 +56,13 @@ onMounted(() => boot().catch((e) => { error.value = errorText(e); log('error', e
       <span v-else-if="state.connected" class="badge ok">● {{ state.info?.model || state.device?.productName }}</span>
       <span v-else-if="state.reconnecting" class="badge warn">waiting for device…</span>
       <span v-else class="badge">not connected</span>
-      <button v-if="!state.connected" class="primary" @click="doConnect">{{ state.reconnecting ? 'Select device' : 'Connect device' }}</button>
-      <button v-if="!state.connected && state.device" :disabled="state.reconnecting" @click="doReconnect">Reconnect</button>
-      <button v-if="state.connected" class="small" :disabled="!!state.busy" @click="disconnect">Disconnect</button>
+      <button v-if="!state.connected" class="primary" :disabled="state.picking || !!state.busy" @click="doConnect">{{ state.reconnecting ? 'Select device' : 'Connect device' }}</button>
+      <button v-if="!state.connected && state.device && !state.waiting" :disabled="state.reconnecting || state.picking || !!state.busy" @click="doReconnect">Reconnect</button>
+      <button v-if="state.busy || state.waiting || state.reconnecting" class="small danger" @click="cancel">Stop waiting</button>
+      <button v-else-if="state.connected" class="small" :disabled="state.probing || state.hw1Pending" @click="disconnect">Disconnect</button>
+      <label class="check small-text">Probe timeout (s)
+        <input v-model.number="state.probeTimeout" type="number" min="1" max="120" style="width:5em" />
+      </label>
     </template>
   </header>
 
@@ -74,11 +78,11 @@ onMounted(() => boot().catch((e) => { error.value = errorText(e); log('error', e
         <div v-if="!state.device" class="panel hero">
           <h2>Connect your device</h2>
           <p class="muted">Plug it over USB, unlock it with your PIN, then click <b>Connect device</b>. Everything runs in your browser; the device talks directly to the vendor's update servers for genuine checks, app installs and firmware updates.</p>
-          <button class="primary" @click="doConnect">Connect device</button>
+          <button class="primary" :disabled="state.picking" @click="doConnect">Connect device</button>
         </div>
         <template v-else>
-          <nav v-if="!state.info?.legacy" class="tabs">
-            <button v-for="t in tabs" :key="t.id" :class="{ active: tab === t.id }" @click="select(t.id)">{{ t.label }}</button>
+          <nav v-if="!state.info?.legacy && !state.hw1Pending" class="tabs">
+            <button v-for="t in tabs" :key="t.id" :disabled="!!state.fwPhase" :class="{ active: tab === t.id }" @click="select(t.id)">{{ t.label }}</button>
           </nav>
           <div v-if="state.busy" class="busy panel">
             <div class="row">
@@ -92,8 +96,10 @@ onMounted(() => boot().catch((e) => { error.value = errorText(e); log('error', e
             </div>
             <div v-if="state.progress !== null" class="bar"><div :style="{ width: (state.progress * 100).toFixed(1) + '%' }"></div></div>
           </div>
-          <Hw1Tab v-if="state.info?.legacy" />
-          <KeepAlive v-else>
+          <p v-if="!state.connected" class="note">Select the same device to continue. If its USB identity changed, use the device picker.</p>
+          <p v-if="state.busy" class="muted small-text">Stopping closes the connection. A command already sent may still take effect.</p>
+          <Hw1Tab v-if="state.info?.legacy || state.hw1Pending" />
+          <KeepAlive v-else-if="state.connected || current.id === 'firmware'" :key="state.session">
             <component :is="current.comp" :key="current.id" />
           </KeepAlive>
         </template>
