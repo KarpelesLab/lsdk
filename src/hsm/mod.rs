@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::transport::Transport;
 
 mod ws;
-use ws::WsConn;
+use ws::{SessionSocket, WsConn};
 
 /// Default HSM websocket base URL.
 pub const DEFAULT_BASE_URL: &str = "wss://scriptrunner.api.live.ledger.com/update";
@@ -147,7 +147,13 @@ pub async fn run<T: Transport + ?Sized>(
     url: &str,
     on_event: &mut dyn FnMut(HsmEvent),
 ) -> Result<HsmOutcome> {
-    run_inner(transport, url, on_event, Session::Normal).await
+    run_inner(
+        transport,
+        &mut WsConn::connect(url).await?,
+        on_event,
+        Session::Normal,
+    )
+    .await
 }
 
 /// Like [`run`], but answers an empty successful response with `"9000"`
@@ -158,7 +164,13 @@ pub async fn run_legacy<T: Transport + ?Sized>(
     url: &str,
     on_event: &mut dyn FnMut(HsmEvent),
 ) -> Result<HsmOutcome> {
-    run_inner(transport, url, on_event, Session::Legacy).await
+    run_inner(
+        transport,
+        &mut WsConn::connect(url).await?,
+        on_event,
+        Session::Legacy,
+    )
+    .await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,17 +188,22 @@ pub(crate) async fn run_firmware<T: Transport + ?Sized>(
     url: &str,
     on_event: &mut dyn FnMut(HsmEvent),
 ) -> Result<()> {
-    run_inner(transport, url, on_event, Session::Firmware).await?;
+    run_inner(
+        transport,
+        &mut WsConn::connect(url).await?,
+        on_event,
+        Session::Firmware,
+    )
+    .await?;
     Ok(())
 }
 
 async fn run_inner<T: Transport + ?Sized>(
     transport: &T,
-    url: &str,
+    ws: &mut impl SessionSocket,
     on_event: &mut dyn FnMut(HsmEvent),
     session: Session,
 ) -> Result<HsmOutcome> {
-    let mut ws = WsConn::connect(url).await?;
     on_event(HsmEvent::Opened);
     // An error from the device is only fatal if the HSM hangs up right after.
     let mut device_error: Option<Error> = None;
@@ -380,30 +397,107 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Script {
+        queries: std::collections::VecDeque<Value>,
+        replies: Vec<Value>,
+        closed: bool,
+    }
+
+    impl SessionSocket for Script {
+        async fn recv(&mut self) -> Result<Option<String>> {
+            assert!(!self.closed);
+            Ok(self.queries.pop_front().map(|msg| msg.to_string()))
+        }
+
+        async fn send(&mut self, reply: String) -> Result<()> {
+            assert!(!self.closed);
+            self.replies.push(serde_json::from_str(&reply)?);
+            Ok(())
+        }
+
+        async fn close(&mut self) {
+            self.closed = true;
+        }
+    }
+
     #[tokio::test]
     async fn only_a_firmware_reboot_can_lose_the_last_reply() {
-        let blocks = serde_json::json!(["e000000000", "e001000000", "e002000000"]);
+        use serde_json::json;
         for (session, index) in [
-            (Session::Firmware, 0),
-            (Session::Firmware, 1),
-            (Session::Normal, 2),
-            (Session::Legacy, 2),
-            (Session::Firmware, 2),
+            (Session::Firmware, 0), // lost permission reply
+            (Session::Firmware, 1), // lost first block
+            (Session::Firmware, 2), // interrupted mid-transfer
+            (Session::Normal, 3),
+            (Session::Legacy, 3),
+            (Session::Firmware, 3),
+            (Session::Firmware, 4), // complete transfer
         ] {
+            let mut ws = Script {
+                queries: [
+                    json!({"query":"exchange", "nonce":42, "data":"e051000000"}),
+                    json!({"query":"bulk", "data":["e000000000","e001000000","e002000000"]}),
+                ]
+                .into(),
+                ..Default::default()
+            };
             let t = DisconnectAt {
                 index,
                 calls: Default::default(),
             };
-            let mut warning = false;
-            let result = send_bulk(&t, Some(blocks.clone()), session, &mut |ev| {
-                warning |= matches!(ev, HsmEvent::Warning { .. });
-            })
-            .await;
-            let reboot = session == Session::Firmware && index == 2;
-            assert_eq!(warning, reboot);
-            assert_eq!(result.is_ok(), reboot);
-            assert_eq!(t.calls.get(), index + 1);
+            let mut events = Vec::new();
+            let result = run_inner(&t, &mut ws, &mut |ev| events.push(ev), session).await;
+            let reboot = session == Session::Firmware && index == 3;
+            let completed = index == 4;
+            if reboot || completed {
+                assert!(result.unwrap().bulk);
+            } else {
+                assert!(matches!(result, Err(Error::Disconnected)));
+            }
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|ev| matches!(ev, HsmEvent::Warning { .. })),
+                reboot
+            );
+            assert_eq!(
+                events.iter().any(|ev| ev.progress() == Some(1.0)),
+                completed
+            );
+            assert_eq!(t.calls.get(), (index + 1).min(4));
+            if index == 0 {
+                assert!(ws.replies.is_empty());
+                assert_eq!(ws.queries.len(), 1);
+                assert!(matches!(events.last(), Some(HsmEvent::PermissionRequested)));
+            } else {
+                assert!(ws.closed);
+                let data = if session == Session::Legacy {
+                    "9000"
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    ws.replies,
+                    [json!({"response":"success","nonce":42,"data":data})]
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_hsm_socket_never_implies_a_reboot() {
+        let mut ws = Script {
+            queries: [serde_json::json!({"query":"exchange", "nonce":1, "data":"e051000000"})]
+                .into(),
+            ..Default::default()
+        };
+        let t = DisconnectAt {
+            index: usize::MAX,
+            calls: Default::default(),
+        };
+        let result = run_inner(&t, &mut ws, &mut |_| {}, Session::Firmware).await;
+        assert!(matches!(result, Err(Error::WebSocket(_))));
+        assert_eq!(t.calls.get(), 1);
     }
 
     #[tokio::test]

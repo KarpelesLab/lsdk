@@ -27,9 +27,17 @@ impl WsConn {
             ws: Some(ws.map_err(ws_err)?),
         })
     }
+}
 
+pub(super) trait SessionSocket {
     /// Next text message, `None` when the connection is closed.
-    pub async fn recv(&mut self) -> Result<Option<String>> {
+    async fn recv(&mut self) -> Result<Option<String>>;
+    async fn send(&mut self, text: String) -> Result<()>;
+    async fn close(&mut self);
+}
+
+impl SessionSocket for WsConn {
+    async fn recv(&mut self) -> Result<Option<String>> {
         let Some(ws) = self.ws.as_mut() else {
             return Ok(None);
         };
@@ -43,7 +51,7 @@ impl WsConn {
         }
     }
 
-    pub async fn send(&mut self, text: String) -> Result<()> {
+    async fn send(&mut self, text: String) -> Result<()> {
         let ws = self
             .ws
             .as_mut()
@@ -51,7 +59,7 @@ impl WsConn {
         ws.send_text(&text).await.map_err(ws_err)
     }
 
-    pub async fn close(&mut self) {
+    async fn close(&mut self) {
         if let Some(mut ws) = self.ws.take() {
             let _ = ws.close().await;
         }
