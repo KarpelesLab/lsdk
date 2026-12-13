@@ -11,3 +11,9 @@ pub use api::{Application, ManagerApi};
 
 #[cfg(all(feature = "manager-api", feature = "hsm"))]
 pub use ops::Manager;
+
+#[cfg(all(feature = "manager-api", feature = "hsm"))]
+mod update;
+
+#[cfg(all(feature = "manager-api", feature = "hsm"))]
+pub use update::AppUpdatePlan;

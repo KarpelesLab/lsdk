@@ -890,6 +890,37 @@ impl HwDevice {
             .map_err(js_err)
     }
 
+    /// Read installed app hashes and preview ordered removals and installations.
+    #[wasm_bindgen(js_name = planAppUpdate)]
+    pub async fn plan_app_update(&self, name: String) -> JsResult<JsValue> {
+        to_js(
+            &self
+                .manager()
+                .plan_app_update(&self.device, &name)
+                .await
+                .map_err(js_err)?,
+        )
+    }
+
+    /// Check the preview against a fresh list before sending commands.
+    #[wasm_bindgen(js_name = applyAppUpdate)]
+    pub async fn apply_app_update(
+        &self,
+        plan: JsValue,
+        on_event: Option<Function>,
+    ) -> JsResult<()> {
+        let plan = from_js(plan)?;
+        self.manager()
+            .apply_app_update(&self.device, &plan, &mut |step, ev| {
+                if let (Some(cb), Ok(v)) = (&on_event, to_js(&ev)) {
+                    let _ = js_sys::Reflect::set(&v, &"app".into(), &step.into());
+                    let _ = cb.call1(&JsValue::NULL, &v);
+                }
+            })
+            .await
+            .map_err(js_err)
+    }
+
     #[wasm_bindgen(js_name = uninstallApp)]
     pub async fn uninstall_app(&self, name: String, on_event: Option<Function>) -> JsResult<()> {
         self.manager()

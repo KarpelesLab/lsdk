@@ -1,9 +1,11 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, nextTick } from 'vue'
 import { state, run, hsmEvent, log, errorText } from '../lib/store.js'
 
 const error = ref(null)
 const installed = ref(null)
+const plan = ref(null)
+const preview = ref(null)
 const catalog = ref(null)
 const query = ref('')
 const showDev = ref(false)
@@ -27,7 +29,7 @@ const filtered = computed(() => {
 function statusOf(app) {
   const inst = installedByName.value.get(app.versionName.toLowerCase())
   if (!inst) return null
-  return inst.installed.hash === app.hash ? 'installed' : 'update'
+  return inst.installed.hash.toLowerCase() === app.hash.toLowerCase() ? 'installed' : 'update'
 }
 
 async function guard(fn) {
@@ -35,13 +37,35 @@ async function guard(fn) {
   try { await fn() } catch (e) { error.value = errorText(e) }
 }
 
-const loadInstalled = () => guard(async () => {
+async function refreshInstalled() {
+  plan.value = null
   installed.value = await run('list apps', async (d) => {
     state.prompt = 'Allow the app list on the device if asked'
     return d.listApps()
   })
   log('info', `${installed.value.length} apps installed`)
-})
+}
+const loadInstalled = () => guard(refreshInstalled)
+
+// A failure may follow a successful removal or dependency installation.
+// Never retain a guessed list or prompt for a refresh on another wallet.
+async function mutate(action) {
+  const session = state.session
+  plan.value = null
+  try {
+    await action()
+  } catch (e) {
+    installed.value = null
+    if (state.connected && state.session === session) {
+      try {
+        await refreshInstalled()
+      } catch (refresh) {
+        throw new Error(`${errorText(e)}. App state unknown. Refresh failed: ${errorText(refresh)}`)
+      }
+    }
+    throw e
+  }
+}
 
 const loadCatalog = () => guard(async () => {
   catalog.value = await run('load catalog', (d) => d.catalog())
@@ -52,9 +76,8 @@ const loadCatalog = () => guard(async () => {
 const catalogEntry = (name) => (catalog.value || []).find((c) => c.versionName.toLowerCase() === name.toLowerCase())
 const installedNames = () => (installed.value ? installed.value.map((a) => a.installed.name) : undefined)
 
-function markInstalled(name) {
+function markInstalled(name, app = catalogEntry(name)) {
   if (!installed.value) return
-  const app = catalogEntry(name)
   installed.value = installed.value.filter((a) => a.installed.name.toLowerCase() !== name.toLowerCase())
   installed.value.push({
     installed: { name: app?.versionName ?? name, hash: app?.hash ?? '', hashCodeData: '', blocks: 0, flags: 0 },
@@ -80,21 +103,38 @@ async function doInstall(name) {
 }
 
 const install = (name) => guard(async () => {
-  await doInstall(name)
+  await mutate(() => doInstall(name))
   log('ok', `${name} installed`)
 })
 
-// Updating = uninstall the old version, then install the new one.
 const update = (name) => guard(async () => {
-  await run(`uninstall ${name}`, (d) => d.uninstallApp(name, hsmEvent))
-  markUninstalled(name)
-  await doInstall(name)
-  log('ok', `${name} updated`)
+  plan.value = await run(`plan update for ${name}`, (d) => {
+    state.prompt = 'Approve reading installed apps to preview the update'
+    return d.planAppUpdate(name)
+  })
+  await nextTick()
+  preview.value?.scrollIntoView({ block: 'nearest' })
+})
+
+const applyUpdate = () => guard(async () => {
+  const selected = plan.value
+  if (!selected) return
+  await mutate(() => run(`update ${selected.name}`, (d) => {
+    state.prompt = 'Approve checking the app list again before any changes'
+    return d.applyAppUpdate(selected, hsmEvent)
+  }))
+  for (const name of selected.remove) markUninstalled(name)
+  selected.install.forEach((name, i) => {
+    const entry = catalogEntry(name)
+    const hash = selected.newHashes[i]
+    markInstalled(name, entry?.hash === hash ? entry : { versionName: name, hash, version: selected.versions[i] })
+  })
+  log('ok', `${selected.name} updated`)
 })
 
 const uninstall = (name) => guard(async () => {
   if (!confirm(`Uninstall ${name}? Your funds are not affected (they live on the blockchain), you can reinstall it any time.`)) return
-  await run(`uninstall ${name}`, (d) => d.uninstallApp(name, hsmEvent))
+  await mutate(() => run(`uninstall ${name}`, (d) => d.uninstallApp(name, hsmEvent)))
   markUninstalled(name)
   log('ok', `${name} uninstalled`)
 })
@@ -108,6 +148,26 @@ const loadAll = async () => {
 <template>
   <div class="grid">
     <p v-if="error" class="error">{{ error }}</p>
+
+    <div v-if="plan" ref="preview" class="panel">
+      <h2>Review update for {{ plan.name }}</h2>
+      <dl class="kv">
+        <dt>Firmware</dt><dd>{{ plan.firmware }}</dd>
+        <dt>Remove first</dt><dd>{{ plan.remove.join(', ') || 'None' }}</dd>
+        <dt>Install in order</dt>
+        <dd>
+          <div v-for="(name, i) in plan.install" :key="name">
+            {{ i + 1 }}. {{ name }} {{ plan.versions[i] }}
+            <span class="muted small-text">{{ plan.newHashes[i] }}</span>
+          </div>
+        </dd>
+      </dl>
+      <p class="note">The device may request approval to read the app list again. An interrupted update can leave apps removed. Check the refreshed list before continuing.</p>
+      <div class="row">
+        <button :disabled="!!state.busy" @click="plan = null">Cancel</button>
+        <button v-if="plan.install.length" class="primary" :disabled="!!state.busy" @click="applyUpdate">Apply update</button>
+      </div>
+    </div>
 
     <div class="panel">
       <div class="row">
@@ -126,15 +186,15 @@ const loadAll = async () => {
             <td class="mono">{{ a.catalog?.version || 'unknown' }}</td>
             <td class="mono muted">{{ kb(a.catalog?.bytes) }}</td>
             <td style="text-align:right">
-              <button v-if="catalog && catalog.find(c => c.versionName.toLowerCase() === a.installed.name.toLowerCase() && c.hash !== a.installed.hash)" class="small" :disabled="!!state.busy" @click="update(a.installed.name)">Update</button>
-              <button class="small danger" :disabled="!!state.busy" @click="uninstall(a.installed.name)">Uninstall</button>
+              <button v-if="catalogEntry(a.installed.name) && statusOf(catalogEntry(a.installed.name)) === 'update'" class="small" :disabled="!!state.busy || !!plan" @click="update(a.installed.name)">Preview update</button>
+              <button class="small danger" :disabled="!!state.busy || !!plan" @click="uninstall(a.installed.name)">Uninstall</button>
             </td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <div class="panel" v-if="catalog">
+    <div class="panel" v-if="catalog && installed">
       <div class="row">
         <h2>Catalog</h2>
         <span class="badge">{{ filtered.length }} apps</span>
@@ -155,7 +215,7 @@ const loadAll = async () => {
             <td class="mono muted">{{ kb(a.bytes) }}</td>
             <td style="text-align:right">
               <span v-if="statusOf(a) === 'installed'" class="badge ok">installed</span>
-              <button v-else class="small" :class="{ primary: statusOf(a) === 'update' }" :disabled="!!state.busy" @click="statusOf(a) === 'update' ? update(a.versionName) : install(a.versionName)">{{ statusOf(a) === 'update' ? 'Update' : 'Install' }}</button>
+              <button v-else class="small" :class="{ primary: statusOf(a) === 'update' }" :disabled="!!state.busy || !!plan" @click="statusOf(a) === 'update' ? update(a.versionName) : install(a.versionName)">{{ statusOf(a) === 'update' ? 'Preview update' : 'Install' }}</button>
             </td>
           </tr>
         </tbody>

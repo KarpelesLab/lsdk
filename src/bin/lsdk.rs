@@ -106,6 +106,16 @@ enum Cmd {
     },
     /// Install an app (and its parent app if needed).
     Install { name: String },
+    /// Preview an app update and its dependencies. Use --apply to perform it.
+    Update {
+        name: String,
+        /// List planned removals and installations without writing (default).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Allow removing and reinstalling the listed apps.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Uninstall an app.
     Uninstall { name: String },
     /// Open an app.
@@ -2094,6 +2104,22 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .await?;
             println!("installed {name}");
+        }
+        Cmd::Update { name, apply, .. } => {
+            let d = open(&cli)?;
+            let plan = manager.plan_app_update(&d, name).await?;
+            print(&plan);
+            if *apply {
+                manager
+                    .apply_app_update(&d, &plan, &mut |step, ev| {
+                        if matches!(ev, HsmEvent::Opened) {
+                            eprintln!("> {step}");
+                        }
+                        progress(ev)
+                    })
+                    .await?;
+                eprintln!("updated {name}");
+            }
         }
         Cmd::Uninstall { name } => {
             manager
