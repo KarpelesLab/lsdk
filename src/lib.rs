@@ -9,13 +9,15 @@
 //!
 //! | Layer | Feature | Content |
 //! |-------|---------|---------|
-//! | core | *(always)* | APDU encoding, status words, HID framing, device models, [`Transport`](transport::Transport) trait, dashboard commands ([`Device`]) |
-//! | native HID | `hid` | [`transport::hid::HidTransport`] built on `hidapi` |
-//! | WebHID | `webhid` | [`transport::webhid::WebHidTransport`] for `wasm32` |
-//! | manager API | `manager-api` | [`manager::api::ManagerApi`]: app catalog, firmware metadata |
-//! | HSM channel | `hsm` | [`hsm`]: the websocket secure channel used for genuine check, install, update |
-//! | manager | `manager` | [`manager::ops`]: genuine check, install / uninstall apps, firmware update |
-//! | apps | `eth`, `btc`, `sol` | app clients ([`apps`]) to derive addresses, build and sign transactions |
+//! | core | *(always)* | APDU encoding, status words, HID framing, device models, [`Transport`] trait, dashboard commands ([`Device`]) |
+//! | native TCP | *(always on native)* | `transport::tcp::TcpTransport` for Speculos and the APDU bridge |
+//! | legacy devices | `btchip` | HW.1 and original Nano setup, signing and update planning |
+//! | native HID | `hid` | `transport::hid::HidTransport` built on `hidapi` |
+//! | WebHID | `webhid` | `transport::webhid::WebHidTransport` for `wasm32` |
+//! | manager API | `manager-api` | `manager::api::ManagerApi`: app catalog, firmware metadata |
+//! | HSM channel | `hsm` | `hsm`: the websocket secure channel used for genuine check, install, update |
+//! | manager | `manager` | `manager::ops`: genuine check, install / uninstall apps, firmware update |
+//! | apps | `eth`, `btc`, `sol` | app clients (`apps`) to derive addresses, build and sign transactions |
 //!
 //! ```no_run
 //! # #[cfg(feature = "hid")]
@@ -31,6 +33,10 @@
 
 #![allow(async_fn_in_trait)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+#[cfg(all(doctest, feature = "cli"))]
+#[doc = include_str!("../README.md")]
+pub mod readme {}
 
 pub mod apdu;
 pub mod device;

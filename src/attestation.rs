@@ -8,24 +8,22 @@
 //! 2. a fresh ephemeral key signed by that device key, over
 //!    `sha256(0x12 || device_nonce || host_nonce || ephemeral_pubkey)`.
 //!
-//! (1) checked against a pinned issuer public key shows the device key was
-//! certified at manufacturing; (2) shows the device holds that key right now
-//! (the host nonce makes it non-replayable). Nothing leaves the machine.
+//! The certificate must verify under one of the configured issuers. The
+//! fresh host nonce binds the second signature to this check and demonstrates
+//! possession of the certified private key. Verification runs locally.
 //!
 //! The root key is the caller's: with the private key of the custom CA
 //! installed on the device, the device asks to allow that named manager;
 //! with any other key (e.g. [`RootKey::generate`]), it asks to allow an
 //! *insecure / foreign manager connection*.
 //!
-//! A successful check proves the secure element is authentic and its
-//! firmware unmodified; it does not prove the rest of the device is clean
-//! (extra hardware such as a spy implant can sit next to a genuine secure
-//! element). Only a device bought directly from the manufacturer guarantees
-//! nothing was added.
+//! The default issuer list is [`KNOWN_ISSUER_KEYS`]. Supplying a custom
+//! issuer changes the trust assumption. An emulator holding the device key
+//! can also pass. This protocol neither measures the running firmware
+//! independently nor checks physical modifications to the device.
 //!
-//! The handshake is not completed (no secure channel is opened), so this
-//! cannot change anything on the device. As a side effect, the next online
-//! manager operation asks again to allow the secure connection.
+//! The handshake stops before opening a secure channel. The next online
+//! manager operation can ask again to allow the secure connection.
 
 use purecrypto::ec::secp256k1::{AffinePoint, ProjectivePoint, Scalar};
 use purecrypto::ec::{Secp256k1EcdsaPrivateKey, Secp256k1EcdsaPublicKey, Secp256k1EcdsaSignature};

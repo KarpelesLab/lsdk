@@ -8,7 +8,7 @@
 //! * response: length of the data without the status word (4 bytes, big
 //!   endian), then the data and the 2-byte status word.
 //!
-//! The I/O is blocking, like [`super::hid::HidTransport`]'s.
+//! The I/O is blocking, like `super::hid::HidTransport`'s.
 //!
 //! [`serve`] is the other end: it answers a client speaking this protocol
 //! with any [`Transport`], e.g. to put a real device on a TCP port the way

@@ -1007,7 +1007,7 @@ enum SolCmd {
     },
 }
 
-const GENUINE_NOTE: &str = "A successful genuine check proves the secure element is authentic and its firmware unmodified. It does not prove the rest of the device is clean: extra hardware (a spy implant, a modified screen, USB or Bluetooth chip...) can sit next to a genuine secure element. Only a device bought directly from the manufacturer guarantees nothing was added.";
+const GENUINE_NOTE: &str = "Offline verification checks the configured issuer and proof of key possession. Online verification relies on the configured HSM. An emulator holding the key can pass. Neither check independently measures firmware or physical integrity.";
 
 fn print<T: Serialize>(v: &T) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
@@ -2022,6 +2022,11 @@ struct Info {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if cli.tcp.is_some() && matches!(cli.cmd, Cmd::Hw1 { .. } | Cmd::List) {
+        return Err(Error::InvalidInput(
+            "list and hw1 require local USB HID, omit --tcp".into(),
+        ));
+    }
     let manager = Manager::new(cli.api.clone(), cli.hsm.clone());
     match &cli.cmd {
         Cmd::List => print(&HidTransport::list()?),

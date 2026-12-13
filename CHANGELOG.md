@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Upgrade outscript to 0.4.2. Ethereum amounts now use `eth::U256`.
+- Require an explicit choice between emulation and live installation for downloads.
+- Require a new directory for each Recover backup. The default is `shares`.
+- Apply Unicode NFKD to BIP-39 passphrases. Use `--legacy-raw-passphrase` to recover wallets created with unnormalized bytes.
+- Resume saved firmware plans explicitly with `firmware update --resume`. Unbound plans from earlier releases cannot be resumed.
+
+### Added
+
+- Preview dependency-aware app updates in the SDK, CLI and browser.
+- Verify Recover files offline before restoration.
+- Bound TCP and WebHID waits and allow cancellation in the console.
+- Test CLI behavior, README examples, standalone wasm builds and browser device interactions in CI.
+
+### Fixed
+
+- Keep firmware checks read-only and verify the installed firmware after reconnection.
+- Guard updates against mismatched devices, interrupted transfers and incompatible MCU images.
+- Preflight legacy firmware scripts, language packs and app layouts before destructive steps.
+- Support PSBT v2 and explicit v0, and finalize nested SegWit spends.
+- Invalidate stale account data and signed results after form edits or device changes.
+- Preserve gas price precision and reject malformed Bitcoin amounts.
+
 ## [0.3.1](https://github.com/KarpelesLab/lsdk/compare/v0.3.0...v0.3.1) - 2026-12-05
 
 ### Other

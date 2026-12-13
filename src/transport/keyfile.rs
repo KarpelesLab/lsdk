@@ -85,6 +85,7 @@ struct State {
     /// install/download), in stream order, as (instruction, arguments).
     /// Kept verbatim so the load stream (SET_LOAD_OFFSET switches, LOAD
     /// chunks, CRCs, ...) can be written out exactly.
+    #[cfg(feature = "scp")]
     fw_cmds: Vec<(u8, Vec<u8>)>,
 }
 
