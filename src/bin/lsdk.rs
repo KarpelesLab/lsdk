@@ -617,9 +617,11 @@ enum AppCmd {
 }
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("download_mode").args(["device_key", "install"]).required(true)))]
 struct DownloadMode {
-    /// Capture only. Emulate a device from a dumped SE key (decrypted .fw and .log).
-    #[arg(long, required_unless_present = "install", conflicts_with_all = ["install", "device", "tcp"])]
+    /// Capture only. Emulate a device from a dumped SE key. Protect the key,
+    /// decrypted .fw and .log (includes ephemeral keys). Use new output files.
+    #[arg(long, conflicts_with_all = ["device", "tcp"])]
     #[cfg_attr(target_os = "linux", arg(conflicts_with = "usbfs"))]
     device_key: Option<std::path::PathBuf>,
     /// Install on the selected USB or TCP device. Records a wire log only.
@@ -742,9 +744,9 @@ enum DownloadStep {
     Osu,
     /// Only the final firmware image.
     Final,
-    /// OSU then final (the device must report the matching state for each;
-    /// the final step reuses the same key file, so its get_version should be
-    /// the post-OSU report).
+    /// Capture only. Fetch OSU then final using one emulated version.
+    /// If the final step needs a new report, run --step final with
+    /// --as-version and a fresh output directory.
     Both,
 }
 
@@ -802,15 +804,17 @@ enum FirmwareCmd {
         /// Which components to fetch.
         #[arg(long, value_enum, default_value_t = DownloadStep::Osu)]
         step: DownloadStep,
-        /// Directory to write the captured streams and plan into.
+        /// Directory for new captures and plan.json. Existing files are preserved.
         #[arg(long)]
         out: std::path::PathBuf,
         /// Fetch one explicit catalog component instead of resolving the plan:
         /// the firmware script name. Requires --firmware-key and --perso.
         #[arg(long, requires_all = ["firmware_key", "perso"], conflicts_with_all = ["osu", "step"])]
         firmware: Option<String>,
+        /// Catalog key for the explicit firmware script.
         #[arg(long, requires = "firmware")]
         firmware_key: Option<String>,
+        /// Catalog personalization identifier for the explicit firmware script.
         #[arg(long, requires = "firmware")]
         perso: Option<String>,
         /// Target id (hex) for an explicit --firmware fetch (default: the
@@ -838,7 +842,7 @@ enum FirmwareCmd {
     FromLog {
         /// Decrypted session log.
         log: std::path::PathBuf,
-        /// Output file (default: the log path with a `.fw` extension).
+        /// New output file (default: the log path with a `.fw` extension).
         #[arg(long, short)]
         out: Option<std::path::PathBuf>,
     },
@@ -1165,19 +1169,28 @@ mod apdu_log {
     }
 
     pub fn start(path: &std::path::Path) -> lsdk::Result<()> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        open_log(path, false)
+    }
+
+    pub fn open_log(path: &std::path::Path, new: bool) -> lsdk::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).create_new(new).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
             .open(path)
             .map_err(|e| lsdk::Error::InvalidInput(format!("{}: {e}", path.display())))?;
         *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Log {
             file,
             start: Instant::now(),
         });
+        // CLI arguments can contain keys or credentials in endpoint URLs.
         note(format_args!(
-            "log started: lsdk {} {}",
-            env!("CARGO_PKG_VERSION"),
-            std::env::args().skip(1).collect::<Vec<_>>().join(" ")
+            "log started: lsdk {}",
+            env!("CARGO_PKG_VERSION")
         ));
         eprintln!("> logging device exchanges to {}", path.display());
         Ok(())
@@ -1306,25 +1319,70 @@ fn open_device_key(path: &std::path::Path) -> Result<Device<Link>> {
     Ok(Device::new(Link::Keyfile(Box::new(t))))
 }
 
-/// Write the emulated device's secure command stream (if any): one
-/// `NAME <args hex>` line per command, in stream order. It always goes to
-/// `<path>~` first and is renamed to `path` only when `complete` (the
-/// download finished successfully), so a `.fw` is never a partial stream.
+/// Publish secret material only after the full write succeeds. Temp files
+/// are private (0600 on Unix), including when replacing a less private key.
+fn write_private(path: &std::path::Path, data: &[u8], replace: bool) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let err = |e| Error::App(format!("{}: {e}", path.display()));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+    tmp.write_all(data).map_err(err)?;
+    tmp.as_file().sync_all().map_err(err)?;
+    if replace {
+        tmp.persist(path)
+    } else {
+        tmp.persist_noclobber(path)
+    }
+    .map_err(|e| err(e.error))?;
+    Ok(())
+}
+
+/// Capture names can come from the catalog or the user. Keep them in the
+/// chosen directory and catch existing files before starting the session.
+fn capture_log(out: &std::path::Path, base: &str, install: bool) -> Result<std::path::PathBuf> {
+    if base.trim().is_empty() || matches!(base, "." | "..") || base.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(Error::InvalidInput(
+            "capture label must be a single file name".into(),
+        ));
+    }
+    let log = out.join(format!("{base}.log"));
+    if install {
+        apdu_log::open_log(&log, true)?;
+    } else {
+        for path in [
+            &log,
+            &out.join(format!("{base}.fw")),
+            &out.join(format!("{base}.fw~")),
+        ] {
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::App(format!("{}: {e}", path.display()))),
+                Ok(_) => {
+                    return Err(Error::InvalidInput(format!(
+                        "{} exists, select a new output directory or label",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(log)
+}
+
+/// Only complete streams get the .fw extension. Keep partial captures as .fw~.
 fn write_firmware(dev: &Device<Link>, path: &std::path::Path, complete: bool) -> Result<()> {
     let Some(text) = dev.transport().take_firmware_stream() else {
         return Ok(());
     };
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push("~");
-    let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, &text).map_err(|e| Error::App(format!("{}: {e}", tmp.display())))?;
     let dst = if complete {
-        std::fs::rename(&tmp, path)
-            .map_err(|e| Error::App(format!("{} -> {}: {e}", tmp.display(), path.display())))?;
-        path
+        path.to_path_buf()
     } else {
-        &tmp
+        path.with_extension("fw~")
     };
+    write_private(&dst, text.as_bytes(), false)?;
     eprintln!(
         "> firmware -> {} ({} commands{})",
         dst.display(),
@@ -1339,7 +1397,7 @@ fn write_firmware(dev: &Device<Link>, path: &std::path::Path, complete: bool) ->
 /// transport (those are captured by `apdu_log` instead).
 fn write_log(dev: &Device<Link>, path: &std::path::Path) -> Result<()> {
     if let Some(trace) = dev.transport().take_trace() {
-        std::fs::write(path, &trace).map_err(|e| Error::App(format!("{}: {e}", path.display())))?;
+        write_private(path, trace.as_bytes(), false)?;
     }
     Ok(())
 }
@@ -2595,7 +2653,7 @@ async fn run(cli: Cli) -> Result<()> {
                         )));
                     }
                     let k = lsdk::scp::RootKey::generate()?;
-                    write_key(&path, &k)?;
+                    write_key(&path, &k, *force)?;
                     println!("CA key written to {}", path.display());
                     println!("public key: {}", hex::encode(k.public_key()));
                 }
@@ -2733,7 +2791,6 @@ async fn run(cli: Cli) -> Result<()> {
                 std::fs::create_dir_all(out)
                     .map_err(|e| Error::App(format!("{}: {e}", out.display())))?;
                 let dev = mode.open(&cli)?;
-                let emulated = !mode.install;
                 let os = dev.get_version().await?;
                 let apps = manager.catalog(&os).await?;
                 let app = apps
@@ -2753,10 +2810,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let base = label.clone().unwrap_or_else(|| {
                     app.firmware.rsplit('/').next().unwrap_or("app").to_string()
                 });
-                let log = out.join(format!("{base}.log"));
-                if !emulated {
-                    apdu_log::start(&log)?;
-                }
+                let log = capture_log(out, &base, mode.install)?;
                 apdu_log::note(format_args!(
                     "download app {} (perso {}, target {:#x})",
                     app.firmware, app.perso, os.target_id
@@ -2900,6 +2954,7 @@ async fn run(cli: Cli) -> Result<()> {
             std::thread::sleep(Duration::from_secs(5));
             let d = reopen(&cli, &expected, Duration::from_secs(120))?;
             let os = d.get_version().await?;
+            firmware::verify_mcu(&os, kind, version)?;
             println!(
                 "device: {}{} (MCU {}, bootloader {})",
                 os.raw_version,
@@ -2955,8 +3010,7 @@ async fn run(cli: Cli) -> Result<()> {
                 )));
             }
             let out = out.clone().unwrap_or_else(|| log.with_extension("fw"));
-            std::fs::write(&out, lsdk::scp::format_stream(&cmds))
-                .map_err(|e| Error::App(format!("{}: {e}", out.display())))?;
+            write_private(&out, lsdk::scp::format_stream(&cmds).as_bytes(), false)?;
             eprintln!(
                 "> {} -> {} ({} commands)",
                 log.display(),
@@ -2986,7 +3040,6 @@ async fn run(cli: Cli) -> Result<()> {
             std::fs::create_dir_all(out)
                 .map_err(|e| Error::App(format!("{}: {e}", out.display())))?;
             let dev = mode.open(&cli)?;
-            let emulated = !mode.install;
             let os = dev.get_version().await?;
 
             // Explicit single component: download exactly this firmware,
@@ -3006,10 +3059,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let base = label
                     .clone()
                     .unwrap_or_else(|| fw.rsplit('/').next().unwrap_or("firmware").to_string());
-                let log = out.join(format!("{base}.log"));
-                if !emulated {
-                    apdu_log::start(&log)?;
-                }
+                let log = capture_log(out, &base, mode.install)?;
                 apdu_log::note(format_args!(
                     "download {fw} (perso {perso}, target {tid:#x})"
                 ));
@@ -3028,11 +3078,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .firmware_update_via(&os, osu.as_deref())
                 .await?
                 .ok_or_else(|| Error::App(format!("no update offered for {}", os.se_version)))?;
-            std::fs::write(
-                out.join("plan.json"),
-                serde_json::to_string_pretty(&update).unwrap_or_default(),
-            )
-            .map_err(|e| Error::App(format!("{e}")))?;
+
             eprintln!(
                 "> plan: OSU {} ({}), final {} ({})",
                 update.osu.name,
@@ -3050,11 +3096,13 @@ async fn run(cli: Cli) -> Result<()> {
                         .into(),
                 ));
             }
+            write_private(
+                &out.join("plan.json"),
+                &serde_json::to_vec_pretty(&update)?,
+                false,
+            )?;
             if want_osu {
-                let log = out.join("osu.log");
-                if !emulated {
-                    apdu_log::start(&log)?;
-                }
+                let log = capture_log(out, "osu", mode.install)?;
                 apdu_log::note(format_args!("download OSU {}", update.osu.firmware));
                 eprintln!("> downloading OSU -> {}", log.display());
                 let r = manager
@@ -3075,10 +3123,7 @@ async fn run(cli: Cli) -> Result<()> {
             if want_final {
                 match update.final_firmware.image()? {
                     Some((fw, key)) => {
-                        let log = out.join("final.log");
-                        if !emulated {
-                            apdu_log::start(&log)?;
-                        }
+                        let log = capture_log(out, "final", mode.install)?;
                         apdu_log::note(format_args!("download final {fw}"));
                         eprintln!("> downloading final firmware -> {}", log.display());
                         let r = manager
@@ -3508,21 +3553,12 @@ fn default_ca_path() -> std::path::PathBuf {
     config_dir().join("ca.key")
 }
 
-fn write_key(path: &std::path::Path, key: &lsdk::scp::RootKey) -> Result<()> {
+fn write_key(path: &std::path::Path, key: &lsdk::scp::RootKey, replace: bool) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| Error::App(format!("{}: {e}", dir.display())))?;
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| Error::App(format!("{}: {e}", path.display())))?;
-    writeln!(f, "{}", hex::encode(key.to_bytes())).map_err(|e| Error::App(e.to_string()))
+    let text = format!("{}\n", hex::encode(key.to_bytes()));
+    write_private(path, text.as_bytes(), replace)
 }
 
 fn read_key(path: &std::path::Path) -> Result<lsdk::scp::RootKey> {
@@ -4187,6 +4223,59 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("bootloader"));
         assert_eq!(transport.sent(), [vec![0xe0, 1, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn captures_use_private_new_files_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "dir/label",
+            "/absolute",
+            "c:\\path",
+            "../parent",
+        ] {
+            assert!(capture_log(dir, bad, false).is_err());
+        }
+        let path = capture_log(dir, "test", false).unwrap();
+        write_private(&path, b"trace", false).unwrap();
+        assert!(capture_log(dir, "test", false).is_err());
+        assert!(capture_log(dir, "test", true).is_err());
+        assert!(write_private(&path, b"later", false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"trace");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+            symlink(&path, dir.join("other.fw")).unwrap();
+            assert!(capture_log(dir, "other", false).is_err());
+        }
+    }
+
+    #[test]
+    fn replacing_a_ca_key_requires_force_and_preserves_privacy() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ca.key");
+        let first = lsdk::scp::RootKey::generate().unwrap();
+        let second = lsdk::scp::RootKey::generate().unwrap();
+        write_key(&path, &first, false).unwrap();
+        assert!(write_key(&path, &second, false).is_err());
+        assert_eq!(read_key(&path).unwrap().public_key(), first.public_key());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_key(&path, &second, true).unwrap();
+        assert_eq!(read_key(&path).unwrap().public_key(), second.public_key());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     #[test]

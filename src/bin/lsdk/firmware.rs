@@ -42,20 +42,37 @@ impl Pending {
     /// Write before the first transfer so an unexpected interruption leaves
     /// enough context for old bootloaders. Never overwrite another plan.
     fn save(&self, path: &Path) -> Result<File> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(file_error)?;
-        }
-        let mut file = File::create_new(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir).map_err(file_error)?;
+        // Publish a complete, private file and carry its lock across the
+        // rename, so a second process cannot race an unfinished plan.
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(file_error)?;
+        tmp.as_file().try_lock().map_err(file_error)?;
+        serde_json::to_writer(&mut tmp, self).map_err(file_error)?;
+        tmp.as_file().sync_all().map_err(file_error)?;
+        tmp.persist_noclobber(path).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
                 file_error("another plan exists. Use `firmware update --resume` or `firmware discard-pending`")
             } else {
                 file_error(e)
             }
-        })?;
-        file.try_lock().map_err(file_error)?;
-        serde_json::to_writer(&mut file, self).map_err(file_error)?;
-        file.sync_all().map_err(file_error)?;
-        Ok(file)
+        })
+    }
+
+    /// An old bootloader can omit both serial and SE target. A recycled
+    /// USB path alone is insufficient to select it for a write.
+    fn check_bootloader(&self, selected: Option<&str>, os: &OsVersion) -> Result<()> {
+        if let DeviceIdentity::Usb {
+            path, serial: None, ..
+        } = &self.device
+            && os.se_target_id.is_none()
+            && selected != Some(path.as_str())
+        {
+            return Err(Error::InvalidInput(
+                "the bootloader reports no serial or SE target. Verify the path in `lsdk list` and resume with `--device <path>`".into()
+            ));
+        }
+        Ok(())
     }
 
     fn load(path: &Path, device: &DeviceIdentity, os: &OsVersion) -> Result<(Self, File)> {
@@ -68,6 +85,26 @@ impl Pending {
         pending.device.check(device)?;
         pending.update.check_device(os)?;
         Ok((pending, file))
+    }
+}
+
+/// Verify an explicit MCU or bootloader transfer against the fresh report.
+pub(super) fn verify_mcu(os: &OsVersion, kind: FlashKind, requested: &str) -> Result<()> {
+    let reported = match kind {
+        FlashKind::Mcu => os.mcu_version(),
+        FlashKind::Bootloader => &os.mcu_bootloader_version,
+    };
+    // Old bootloaders can omit a trailing zero patch (0.6 vs 0.6.0).
+    let same = reported == requested
+        || (kind == FlashKind::Bootloader
+            && (reported.strip_suffix(".0") == Some(requested)
+                || requested.strip_suffix(".0") == Some(reported)));
+    if !reported.is_empty() && same && !(kind == FlashKind::Mcu && os.is_bootloader) {
+        Ok(())
+    } else {
+        Err(Error::App(format!(
+            "cannot confirm {kind:?} {requested}, device reported {reported:?}"
+        )))
     }
 }
 
@@ -246,6 +283,7 @@ async fn transfer(
             {
                 return Err(unconfirmed(&os, u));
             }
+            pending.check_bootloader(cli.device.as_deref(), &os)?;
             bootloaders.push(os.raw_version);
             apdu_log::note(format_args!("step: flash the MCU"));
             let kind = manager.flash_mcu(&d, u, &mut progress).await?;
@@ -342,6 +380,11 @@ mod tests {
         let pending = plan();
         let os = OsVersion::parse(&[1, 0, 0, 1]).unwrap();
         let guard = pending.save(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
         assert!(pending.save(&path).is_err());
         assert!(Pending::load(&path, &pending.device, &os).is_err());
         drop(guard);
@@ -350,6 +393,26 @@ mod tests {
         assert!(Pending::load(&path, &pending.device, &os).is_ok());
         std::fs::write(&path, serde_json::to_vec(&pending.update).unwrap()).unwrap();
         assert!(Pending::load(&path, &pending.device, &os).is_err());
+    }
+
+    #[test]
+    fn unidentified_bootloader_requires_explicit_selection() {
+        let mut pending = plan();
+        pending.device = DeviceIdentity::Usb {
+            path: "A".into(),
+            serial: None,
+            model: None,
+        };
+        let os = OsVersion::parse(b"\x01\x00\x00\x01\x030.6").unwrap();
+        assert!(pending.check_bootloader(None, &os).is_err());
+        assert!(pending.check_bootloader(Some("B"), &os).is_err());
+        pending.check_bootloader(Some("A"), &os).unwrap();
+        verify_mcu(&os, FlashKind::Bootloader, "0.6.0").unwrap();
+        assert!(verify_mcu(&os, FlashKind::Bootloader, "0.7").is_err());
+        assert!(verify_mcu(&os, FlashKind::Mcu, "1.7").is_err());
+        let os = OsVersion::parse(b"\x31\x10\x00\x01\x051.4.2\x00\x031.5").unwrap();
+        verify_mcu(&os, FlashKind::Mcu, "1.5").unwrap();
+        assert!(verify_mcu(&os, FlashKind::Mcu, "1.6").is_err());
     }
 
     #[test]
