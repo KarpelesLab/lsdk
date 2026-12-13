@@ -53,6 +53,12 @@ pub enum Error {
     #[error("device is locked")]
     Locked,
 
+    /// A legacy dongle rejected the PIN and reported the remaining attempts.
+    #[error(
+        "wrong PIN, {0} attempt(s) left before the dongle erases itself. Unplug and replug it before trying again"
+    )]
+    WrongPin(u8),
+
     /// HTTP error when talking to the manager API.
     #[error("http error: {0}")]
     Http(String),

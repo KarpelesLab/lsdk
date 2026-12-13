@@ -136,15 +136,20 @@ watch(() => state.session, () => {
 }, { flush: 'sync' })
 
 // 3 wrong PINs, replugging after each (the dongle halts until then).
-async function eraseDongle(version) {
+async function eraseDongle({ version, architecture }) {
+  let attempts = 4
   for (let i = 0; i < 4; i++) {
     const info = await run('update: check the PIN state', (d) => d.hw1Info(), { retryOnDisconnect: false })
-    if (info.firmware.version !== version) throw new Error('dongle firmware changed during erase')
+    if (info.firmware.version !== version || info.firmware.architecture !== architecture) throw new Error('dongle firmware changed during erase')
     if (!info.setUp) { log('ok', 'the dongle is erased'); return }
     if (i === 3) break
+    if (!Number.isInteger(info.pinAttempts) || info.pinAttempts <= 0 || info.pinAttempts >= attempts) {
+      throw new Error('unexpected PIN counter during erase, check the dongle before continuing')
+    }
+    attempts = info.pinAttempts
     const wrong = String(Math.floor(Math.random() * 100)).padStart(2, '0') // never a valid PIN
     await run('update: erase (wrong PIN)', (d) => d.hw1VerifyPin(wrong)).catch((e) => {
-      if (!/^wrong PIN/.test(errorText(e)) && e?.statusCode !== '0x6983') throw e
+      if (e?.kind !== 'WrongPin' && e?.statusCode !== '0x6983') throw e
     })
     log('info', `wrong PIN sent (${info.pinAttempts} attempt(s) were left): replug the dongle`)
     upd.needReplug = true
@@ -175,7 +180,7 @@ const doUpdate = () => guard(async () => {
             throw new Error('cannot erase without a verified update path')
           }
           if (!confirm(`Erase this dongle running ${plan.version}? All keys will be lost. Verified scripts include ${files.join(', ')}. Later steps depend on bootloader identification.`)) return
-          await eraseDongle(plan.version)
+          await eraseDongle(plan)
           next = true
           break
         }

@@ -204,10 +204,7 @@ fn lv(data: &[u8]) -> Result<Vec<u8>> {
 
 fn pin_error(sw: StatusWord) -> Error {
     if sw.0 & 0xfff0 == 0x63c0 {
-        Error::App(format!(
-            "wrong PIN, {} attempt(s) left before the dongle erases itself; unplug and replug it before trying again",
-            sw.0 & 0x0f
-        ))
+        Error::WrongPin((sw.0 & 0x0f) as u8)
     } else {
         sw.into()
     }
@@ -1015,6 +1012,21 @@ async fn trusted_input<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pin_rejection_and_missing_reply_are_distinct() {
+        let d = Device::new(crate::transport::mock::MockTransport::new().expect("", "63c2"));
+        let wallet = BtchipWallet::new(&d);
+        assert!(matches!(
+            wallet.verify_pin("00").await,
+            Err(Error::WrongPin(2))
+        ));
+        assert!(matches!(
+            wallet.verify_pin("00").await,
+            Err(Error::Transport(_))
+        ));
+        assert_eq!(d.transport().sent().len(), 2);
+    }
 
     #[test]
     fn bip39_vector() {

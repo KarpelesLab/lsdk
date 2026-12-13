@@ -1746,8 +1746,13 @@ async fn hw1_script(dir: &Option<std::path::PathBuf>, name: &str) -> Result<Vec<
 
 /// Erase a set-up dongle with wrong PINs (it erases itself after 3). After
 /// each wrong PIN the dongle answers 0x6faa (halted) until it is replugged.
-async fn hw1_erase(cli: &Cli, expected: &btchip::FirmwareInfo, serial: Option<&str>) -> Result<()> {
+async fn hw1_erase(
+    cli: &Cli,
+    expected: &btchip::FirmwareInfo,
+    device: &DeviceIdentity,
+) -> Result<()> {
     let mut asked = false;
+    let mut previous = None;
     let start = std::time::Instant::now();
     loop {
         if start.elapsed() > Duration::from_secs(30 * 60) {
@@ -1758,8 +1763,11 @@ async fn hw1_erase(cli: &Cli, expected: &btchip::FirmwareInfo, serial: Option<&s
             Err(Error::NoDevice) => continue,
             Err(e) => return Err(e),
         };
+        device.check(&DeviceIdentity::usb(d.transport().info()))?;
         if bootloader {
-            return Ok(());
+            return Err(Error::App(
+                "unexpected bootloader during legacy erase".into(),
+            ));
         }
         let w = btchip::BtchipWallet::new(&d);
         let left = match w.pin_attempts().await {
@@ -1778,20 +1786,39 @@ async fn hw1_erase(cli: &Cli, expected: &btchip::FirmwareInfo, serial: Option<&s
             eprintln!("> the dongle is erased");
             return Ok(());
         };
-        if serial.is_some_and(|s| d.transport().info().serial.as_deref() != Some(s))
-            || &w.firmware().await? != expected
-        {
+        if &w.firmware().await? != expected {
             return Err(Error::App(
                 "legacy device or firmware changed during erase".into(),
             ));
         }
+        // Never repeat a write unless an observed change in the PIN counter
+        // confirms that the previous command was processed.
+        if !(1..=3).contains(&left) || previous.is_some_and(|n| left >= n) {
+            return Err(Error::App(
+                "unexpected PIN counter during erase, check the dongle before continuing".into(),
+            ));
+        }
+        previous = Some(left);
         // Two digits: never a valid PIN (4 to 32 characters).
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|t| t.subsec_nanos())
             .unwrap_or(0)
             % 100;
-        let _ = w.verify_pin(&format!("{n:02}")).await;
+        match w.verify_pin(&format!("{n:02}")).await {
+            Err(Error::WrongPin(n)) if n == left - 1 => {}
+            Err(Error::Status(lsdk::StatusWord(0x6983))) => {}
+            Err(e) => {
+                return Err(Error::App(format!(
+                    "erase outcome unknown ({e}), check the dongle before continuing"
+                )));
+            }
+            Ok(_) => {
+                return Err(Error::InvalidResponse(
+                    "unexpected PIN acceptance during erase".into(),
+                ));
+            }
+        }
         eprintln!("> wrong PIN sent ({left} attempt(s) were left)");
         asked = false;
     }
@@ -1903,9 +1930,9 @@ async fn hw1_update(
                     let fw = source
                         .as_ref()
                         .ok_or_else(|| Error::App("missing OS version".into()))?;
-                    let serial = d.transport().info().serial.clone();
+                    let identity = DeviceIdentity::usb(d.transport().info());
                     drop(d);
-                    hw1_erase(cli, fw, serial.as_deref()).await?;
+                    hw1_erase(cli, fw, &identity).await?;
                     break;
                 }
                 _ => {

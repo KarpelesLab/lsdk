@@ -32,6 +32,7 @@ fn js_err(e: Error) -> JsValue {
     let kind = match &e {
         Error::UserRefused => "UserRefused",
         Error::Locked => "Locked",
+        Error::WrongPin(_) => "WrongPin",
         Error::Disconnected => "Disconnected",
         Error::Timeout => "Timeout",
         Error::Cancelled => "Cancelled",
@@ -634,6 +635,7 @@ impl HwDevice {
         to_js(&serde_json::json!({
             "mode": "os",
             "version": fw.version,
+            "architecture": fw.architecture,
             "setUp": set_up,
             "slow": false,
             "steps": steps,
