@@ -33,6 +33,8 @@ fn js_err(e: Error) -> JsValue {
         Error::UserRefused => "UserRefused",
         Error::Locked => "Locked",
         Error::Disconnected => "Disconnected",
+        Error::Timeout => "Timeout",
+        Error::Cancelled => "Cancelled",
         Error::DashboardExpected => "DashboardExpected",
         Error::NoDevice => "NoDevice",
         Error::NotFound(_) => "NotFound",
@@ -352,6 +354,25 @@ struct SolTxOut {
     signature: String,
 }
 
+// Only publicly available scripts with pinned hashes survive a replug.
+// Do not require another network request after erasing a configured device.
+async fn hw1_script(file: &str) -> JsResult<std::rc::Rc<Vec<Vec<u8>>>> {
+    type Script = std::rc::Rc<Vec<Vec<u8>>>;
+    thread_local! {
+        static SCRIPTS: RefCell<std::collections::BTreeMap<String, Script>> = const { RefCell::new(std::collections::BTreeMap::new()) };
+    }
+    if let Some(script) = SCRIPTS.with_borrow(|m| m.get(file).cloned()) {
+        return Ok(script);
+    }
+    let script = Script::new(
+        crate::btchip_update::fetch_script(file)
+            .await
+            .map_err(js_err)?,
+    );
+    SCRIPTS.with_borrow_mut(|m| m.insert(file.to_owned(), script.clone()));
+    Ok(script)
+}
+
 /// A device connected over WebHID.
 #[wasm_bindgen]
 pub struct HwDevice {
@@ -373,11 +394,24 @@ impl HwDevice {
         Ok(Self::from_transport(t))
     }
 
-    /// Reconnect to an already authorized device (no picker), e.g. after the
-    /// device re-enumerated (app opened / closed, firmware reboot).
+    /// Connect to a single authorized device without a picker (fails if
+    /// multiple are present). Use reconnectSame for a pending operation.
     pub async fn reconnect() -> JsResult<HwDevice> {
         let t = WebHidTransport::open_granted().await.map_err(js_err)?;
         Ok(Self::from_transport(t))
+    }
+
+    /// Reopen only the previously selected browser HIDDevice object.
+    #[wasm_bindgen(js_name = reconnectSame)]
+    pub async fn reconnect_same(previous: JsValue) -> JsResult<HwDevice> {
+        let t = WebHidTransport::reopen(&previous).await.map_err(js_err)?;
+        Ok(Self::from_transport(t))
+    }
+
+    /// Per-APDU deadline, in milliseconds. Reopen after a timeout.
+    #[wasm_bindgen(js_name = setTimeoutMs)]
+    pub fn set_timeout_ms(&self, ms: u32) {
+        self.device.transport().set_timeout_ms(ms);
     }
 
     /// Number of authorized devices currently plugged.
@@ -447,13 +481,15 @@ impl HwDevice {
         words: Option<String>,
         passphrase: String,
         testnet: bool,
+        legacy_raw_passphrase: Option<bool>,
     ) -> JsResult<bool> {
+        let derive = if legacy_raw_passphrase.unwrap_or(false) {
+            crate::btchip::bip39_seed_legacy
+        } else {
+            crate::btchip::bip39_seed
+        };
         let seed = match words {
-            Some(w) => Some(
-                crate::btchip::bip39_seed(&w, &passphrase)
-                    .map_err(js_err)?
-                    .to_vec(),
-            ),
+            Some(w) => Some(derive(&w, &passphrase).map_err(js_err)?.to_vec()),
             None => None,
         };
         let mut s = crate::btchip::Setup::new(pin, seed);
@@ -552,6 +588,9 @@ impl HwDevice {
         if bootloader {
             let info = up::bootloader_info(&self.device).await.map_err(js_err)?;
             let step = up::plan_bootloader(&info).map_err(js_err)?;
+            for file in up::preflight_files(std::slice::from_ref(&step)).map_err(js_err)? {
+                hw1_script(&file).await?;
+            }
             return to_js(&serde_json::json!({
                 "mode": "bootloader",
                 "version": up::version_string(info.version),
@@ -566,6 +605,9 @@ impl HwDevice {
         let (a, b, c) = crate::model::parse_version(&fw.version);
         let steps =
             up::plan_os((fw.architecture, up::v(a, b, c)), set_up, os_loaded).map_err(js_err)?;
+        for file in up::preflight_files(&steps).map_err(js_err)? {
+            hw1_script(&file).await?;
+        }
         to_js(&serde_json::json!({
             "mode": "os",
             "version": fw.version,
@@ -590,7 +632,7 @@ impl HwDevice {
             .file()
             .ok_or_else(|| js_err(Error::InvalidInput("this step has no file".into())))?
             .to_string();
-        let apdus = up::fetch_script(&file).await.map_err(js_err)?;
+        let apdus = hw1_script(&file).await?;
         let mut progress = |i: usize, n: usize| {
             if let Some(f) = &on_progress {
                 let _ = f.call2(
@@ -632,6 +674,9 @@ impl HwDevice {
     pub async fn info(&self) -> JsResult<JsValue> {
         let (app, locked) = match self.device.get_app_and_version().await {
             Ok(a) => (Some(a), false),
+            Err(e @ (Error::Timeout | Error::Cancelled | Error::Disconnected)) => {
+                return Err(js_err(e));
+            }
             Err(Error::Locked) => (None, true),
             Err(_) => (None, false),
         };
@@ -639,7 +684,12 @@ impl HwDevice {
         // No device name here: reading it asks the user for consent on the
         // device. Use `getName()` explicitly.
         let version = if on_dashboard {
-            self.device.get_version().await.ok()
+            match self.device.get_version().await {
+                Err(e @ (Error::Timeout | Error::Cancelled | Error::Disconnected)) => {
+                    return Err(js_err(e));
+                }
+                result => result.ok(),
+            }
         } else {
             None
         };

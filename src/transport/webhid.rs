@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures_util::StreamExt;
+use futures_util::future::{AbortHandle, Abortable, Either, select};
 use futures_util::lock::Mutex;
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsCast;
@@ -23,6 +24,11 @@ use crate::{LEGACY_VENDOR_ID, VENDOR_ID};
 
 #[wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(js_name = setTimeout, catch)]
+    fn set_timeout(callback: &js_sys::Function, ms: i32) -> std::result::Result<i32, JsValue>;
+    #[wasm_bindgen(js_name = clearTimeout)]
+    fn clear_timeout(timer: i32);
+
     /// The browser `HIDDevice` object.
     #[wasm_bindgen(js_name = HIDDevice)]
     #[derive(Clone, Debug)]
@@ -119,6 +125,16 @@ pub async fn granted_devices() -> Result<Vec<HidDevice>> {
 
 type Packet = Result<Vec<u8>>;
 
+// Disarm even when the caller drops the exchange future. Otherwise the
+// browser could invoke a closure that wasm-bindgen has already released.
+struct Timer(i32);
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        clear_timeout(self.0);
+    }
+}
+
 /// WebHID transport.
 pub struct WebHidTransport {
     device: HidDevice,
@@ -126,6 +142,8 @@ pub struct WebHidTransport {
     on_report: Closure<dyn FnMut(JsValue)>,
     on_disconnect: Closure<dyn FnMut(JsValue)>,
     disconnected: Rc<Cell<bool>>,
+    timeout_ms: Cell<i32>,
+    cancel: Cell<Option<AbortHandle>>,
     channel: u16,
     /// Legacy BTChip device with bare HID framing (`61xx` replies).
     plain: Cell<bool>,
@@ -142,12 +160,26 @@ impl WebHidTransport {
         Self::open_device(dev).await
     }
 
-    /// Open the first already-granted device (no picker), if any.
+    /// Open the sole already-granted device. Use the picker if ambiguous.
+    /// When continuing an operation, use [`Self::reopen`] to bind the
+    /// connection to a previously selected HID device.
     pub async fn open_granted() -> Result<Self> {
+        let mut devices = granted_devices().await?;
+        if devices.len() > 1 {
+            return Err(Error::InvalidInput(
+                "multiple authorized devices, select one explicitly".into(),
+            ));
+        }
+        Self::open_device(devices.pop().ok_or(Error::NoDevice)?).await
+    }
+
+    /// Reopen only the same browser HID object. Some re-enumerations create
+    /// a fresh object, in which case the user must select it again.
+    pub async fn reopen(previous: &JsValue) -> Result<Self> {
         let dev = granted_devices()
             .await?
             .into_iter()
-            .next()
+            .find(|d| Object::is(d, previous))
             .ok_or(Error::NoDevice)?;
         Self::open_device(dev).await
     }
@@ -208,6 +240,8 @@ impl WebHidTransport {
             on_disconnect,
             plain: Cell::new(plain),
             disconnected,
+            timeout_ms: Cell::new(300_000),
+            cancel: Cell::new(None),
             channel: DEFAULT_CHANNEL,
         })
     }
@@ -243,8 +277,19 @@ impl WebHidTransport {
         self.disconnected.get()
     }
 
-    /// Close the device.
+    /// Set a per-APDU timeout in milliseconds (default five minutes).
+    /// An expired transport must be reopened to avoid consuming late replies.
+    pub fn set_timeout_ms(&self, ms: u32) {
+        self.timeout_ms.set(ms.clamp(1, i32::MAX as u32) as i32);
+    }
+
+    /// Cancel an outstanding exchange and close the connection. Cancellation
+    /// cannot undo an APDU that has already reached the device.
     pub async fn close(&self) -> Result<()> {
+        self.disconnected.set(true);
+        if let Some(cancel) = self.cancel.take() {
+            cancel.abort();
+        }
         if self.device.opened() {
             JsFuture::from(self.device.close()).await.map_err(js_err)?;
         }
@@ -273,6 +318,41 @@ impl Transport for WebHidTransport {
         if self.disconnected.get() {
             return Err(Error::Disconnected);
         }
+        // Use one deadline for sending all reports and reading all packets.
+        // Cancellation must also interrupt a pending sendReport promise.
+        let (tx, deadline) = futures_channel::oneshot::channel();
+        let callback = Closure::once(move || {
+            let _ = tx.send(());
+        });
+        let _timer = Timer(
+            set_timeout(callback.as_ref().unchecked_ref(), self.timeout_ms.get())
+                .map_err(js_err)?,
+        );
+        let (handle, registration) = AbortHandle::new_pair();
+        self.cancel.set(Some(handle));
+        let exchange = Abortable::new(self.exchange_reports(apdu, &mut rx), registration);
+        let exchange = std::pin::pin!(exchange);
+        let outcome = select(exchange, deadline).await;
+        self.cancel.take();
+        match outcome {
+            Either::Left((result, _)) => result.unwrap_or(Err(Error::Cancelled)),
+            Either::Right(_) => {
+                self.disconnected.set(true);
+                if self.device.opened() {
+                    let _ = self.device.close();
+                }
+                Err(Error::Timeout)
+            }
+        }
+    }
+}
+
+impl WebHidTransport {
+    async fn exchange_reports(
+        &self,
+        apdu: &[u8],
+        rx: &mut UnboundedReceiver<Packet>,
+    ) -> Result<Vec<u8>> {
         // Drop anything stale.
         while let Ok(p) = rx.try_recv() {
             p?;

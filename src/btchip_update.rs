@@ -586,7 +586,9 @@ fn newer(a: (u8, u32), b: (u8, u32)) -> bool {
 
 /// Steps from OS mode: `os` is `(architecture, version)` from `GET FIRMWARE
 /// VERSION`, `set_up` whether the dongle is set up, `os_loaded` whether the
-/// latest OS was just loaded by this update.
+/// latest OS was just loaded by this update. Steps following [`Step::Erase`]
+/// are a preview. Verify [`preflight_files`] before erasing, then re-read
+/// the device and plan again after it has been erased.
 pub fn plan_os(os: (u8, u32), set_up: bool, os_loaded: bool) -> Result<Vec<Step>> {
     if os == LATEST_OS {
         return Ok(if os_loaded {
@@ -602,9 +604,6 @@ pub fn plan_os(os: (u8, u32), set_up: bool, os_loaded: bool) -> Result<Vec<Step>
             version_string(LATEST_OS.1)
         )));
     }
-    if set_up && newer(SUB_FIRMWARE_FROM, os) {
-        return Ok(vec![Step::Erase]);
-    }
     let reloader = OS_RELOADERS
         .iter()
         .find(|(k, _)| *k == os)
@@ -617,11 +616,28 @@ pub fn plan_os(os: (u8, u32), set_up: bool, os_loaded: bool) -> Result<Vec<Step>
             ))
         })?;
     let mut steps = Vec::new();
+    if set_up && newer(SUB_FIRMWARE_FROM, os) {
+        steps.push(Step::Erase);
+    }
     if let Some((_, f)) = OS_INITS.iter().find(|(k, _)| *k == os) {
         steps.push(Step::OsInit(f.to_string()));
     }
     steps.push(Step::ReloadBootloaderFromOs(reloader));
     Ok(steps)
+}
+
+/// Files that can be verified now, including the final OS initialization
+/// script. Bootloader images can only be selected after reading the customer ID.
+pub fn preflight_files(steps: &[Step]) -> Result<Vec<String>> {
+    let mut files: Vec<_> = steps
+        .iter()
+        .filter_map(Step::file)
+        .map(str::to_owned)
+        .collect();
+    if steps.iter().any(Step::reboots) {
+        files.push(init_file(LATEST_OS)?);
+    }
+    Ok(files)
 }
 
 fn init_file(os: (u8, u32)) -> Result<String> {
@@ -741,8 +757,20 @@ mod tests {
         );
         assert_eq!(
             plan_os((0x20, v(1, 0, 1)), true, false).unwrap(),
-            vec![Step::Erase]
+            vec![
+                Step::Erase,
+                Step::OsInit("init-1101".into()),
+                Step::ReloadBootloaderFromOs("reloader-1101".into())
+            ]
         );
+        let steps = plan_os((0x20, v(1, 0, 1)), true, false).unwrap();
+        assert_eq!(
+            preflight_files(&steps).unwrap(),
+            ["init-1101", "reloader-1101", "init-1104"]
+        );
+        for configured in [true, false] {
+            assert!(plan_os((0, v(1, 4, 2)), configured, false).is_err());
+        }
         assert_eq!(
             plan_os(LATEST_OS, false, false).unwrap(),
             vec![Step::UpToDate]

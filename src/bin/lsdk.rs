@@ -243,6 +243,9 @@ enum Hw1Cmd {
         /// BIP-39 passphrase for --words.
         #[arg(long, default_value = "")]
         passphrase: String,
+        /// Use the original UTF-8 passphrase bytes for wallets created by lsdk <= 0.3.1.
+        #[arg(long, requires = "words")]
+        legacy_raw_passphrase: bool,
         /// Secondary PIN (up to 4 characters) opening a random decoy wallet.
         #[arg(long)]
         secondary_pin: Option<String>,
@@ -1470,13 +1473,15 @@ async fn hw1_open_any(cli: &Cli, wait: Duration) -> Result<(Device<HidTransport>
     use lsdk::framing::{LegacyFraming, legacy_framing};
     let start = std::time::Instant::now();
     let info = loop {
-        let found = HidTransport::list()?
+        let mut matches = HidTransport::list()?
             .into_iter()
-            .find(|d| match &cli.device {
-                Some(p) => &d.path == p,
-                None => d.legacy,
-            });
-        if let Some(i) = found {
+            .filter(|d| d.legacy && cli.device.as_ref().is_none_or(|p| &d.path == p));
+        if let Some(i) = matches.next() {
+            if matches.next().is_some() {
+                return Err(Error::InvalidInput(
+                    "multiple legacy devices, select one with --device".into(),
+                ));
+            }
             break i;
         }
         if start.elapsed() > wait {
@@ -1560,7 +1565,7 @@ async fn hw1_script(dir: &Option<std::path::PathBuf>, name: &str) -> Result<Vec<
 
 /// Erase a set-up dongle with wrong PINs (it erases itself after 3). After
 /// each wrong PIN the dongle answers 0x6faa (halted) until it is replugged.
-async fn hw1_erase(cli: &Cli) -> Result<()> {
+async fn hw1_erase(cli: &Cli, expected: &btchip::FirmwareInfo, serial: Option<&str>) -> Result<()> {
     let mut asked = false;
     let start = std::time::Instant::now();
     loop {
@@ -1592,6 +1597,13 @@ async fn hw1_erase(cli: &Cli) -> Result<()> {
             eprintln!("> the dongle is erased");
             return Ok(());
         };
+        if serial.is_some_and(|s| d.transport().info().serial.as_deref() != Some(s))
+            || &w.firmware().await? != expected
+        {
+            return Err(Error::App(
+                "legacy device or firmware changed during erase".into(),
+            ));
+        }
         // Two digits: never a valid PIN (4 to 32 characters).
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1614,17 +1626,22 @@ async fn hw1_update(
         Step, bootloader_info, is_slow_bootloader, plan_bootloader, plan_os, run_script,
         version_string,
     };
+    let mut scripts = std::collections::BTreeMap::new();
     let mut os_loaded = false;
     for _ in 0..12 {
         let (d, bootloader) = hw1_open_any(cli, Duration::from_secs(90)).await?;
-        let (steps, slow) = if bootloader {
+        let (steps, slow, source) = if bootloader {
             let info = bootloader_info(&d).await?;
             eprintln!(
                 "> bootloader {}, customer id {:04x}",
                 version_string(info.version),
                 info.customer_id
             );
-            (vec![plan_bootloader(&info)?], is_slow_bootloader(&info))
+            (
+                vec![plan_bootloader(&info)?],
+                is_slow_bootloader(&info),
+                None,
+            )
         } else {
             let w = btchip::BtchipWallet::new(&d);
             let halted = |e: &Error| matches!(e, Error::Status(sw) if sw.0 == 0x6faa);
@@ -1635,12 +1652,6 @@ async fn hw1_update(
             }
             .await
             {
-                // Halted after a wrong PIN: an erase in progress.
-                Err(e) if halted(&e) && erase && !dry_run => {
-                    drop(d);
-                    hw1_erase(cli).await?;
-                    continue;
-                }
                 Err(e) if halted(&e) => {
                     return Err(Error::App(
                         "the dongle is halted after a wrong PIN: unplug it and plug it back".into(),
@@ -1660,13 +1671,20 @@ async fn hw1_update(
                 set_up,
                 os_loaded,
             )?;
-            (steps, false)
+            (steps, false, Some(fw))
         };
+        for file in lsdk::btchip_update::preflight_files(&steps)? {
+            if !scripts.contains_key(&file) {
+                let script = hw1_script(dir, &file).await?;
+                eprintln!("> verified {file} ({} APDUs)", script.len());
+                scripts.insert(file, script);
+            }
+        }
         if dry_run {
             for s in &steps {
                 match s.file() {
                     Some(f) => {
-                        let apdus = hw1_script(dir, f).await?;
+                        let apdus = &scripts[f];
                         eprintln!("> would send {f} ({} APDUs, hash checked)", apdus.len());
                     }
                     None => eprintln!("> {s:?}"),
@@ -1700,13 +1718,17 @@ async fn hw1_update(
                                 .into(),
                         ));
                     }
+                    let fw = source
+                        .as_ref()
+                        .ok_or_else(|| Error::App("missing OS version".into()))?;
+                    let serial = d.transport().info().serial.clone();
                     drop(d);
-                    hw1_erase(cli).await?;
+                    hw1_erase(cli, fw, serial.as_deref()).await?;
                     break;
                 }
                 _ => {
                     let name = step.file().unwrap_or_default().to_string();
-                    let apdus = hw1_script(dir, &name).await?;
+                    let apdus = &scripts[&name];
                     let mut progress = |i: usize, n: usize| {
                         eprint!("\r> {name}: {i}/{n}");
                         if i == n {
@@ -1714,7 +1736,7 @@ async fn hw1_update(
                         }
                         let _ = std::io::stderr().flush();
                     };
-                    run_script(&d, &apdus, step.options(slow), &mut progress).await?;
+                    run_script(&d, apdus, step.options(slow), &mut progress).await?;
                     if matches!(step, Step::LoadOs(_)) {
                         os_loaded = true;
                     }
@@ -3395,6 +3417,7 @@ async fn run(cli: Cli) -> Result<()> {
                     pin,
                     words,
                     passphrase,
+                    legacy_raw_passphrase,
                     secondary_pin,
                     testnet,
                     i_understand_the_seed_travels_over_usb,
@@ -3412,7 +3435,12 @@ async fn run(cli: Cli) -> Result<()> {
                                         .into(),
                                 ));
                             }
-                            Some(btchip::bip39_seed(phrase, passphrase)?.to_vec())
+                            let derive = if *legacy_raw_passphrase {
+                                btchip::bip39_seed_legacy
+                            } else {
+                                btchip::bip39_seed
+                            };
+                            Some(derive(phrase, passphrase)?.to_vec())
                         }
                         None => None,
                     };

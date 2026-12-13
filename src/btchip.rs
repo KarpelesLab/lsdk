@@ -486,8 +486,16 @@ pub fn message_signature_base64(der: &[u8], compressed: bool) -> Result<String> 
 const BIP39_ENGLISH: &str = include_str!("bip39_english.txt");
 
 /// BIP32 seed (64 bytes) of a BIP-39 English phrase, after checking its words
-/// and checksum. For [`Setup::seed`].
+/// and checksum. Normalizes the passphrase with Unicode NFKD. For [`Setup::seed`].
 pub fn bip39_seed(phrase: &str, passphrase: &str) -> Result<[u8; 64]> {
+    use unicode_normalization::UnicodeNormalization;
+    bip39_seed_legacy(phrase, &passphrase.nfkd().collect::<String>())
+}
+
+/// Recover a wallet created by lsdk through 0.3.1 with an unnormalized
+/// passphrase. This uses its original UTF-8 bytes. Use [`bip39_seed`] for
+/// standard BIP-39 derivation and all new wallets.
+pub fn bip39_seed_legacy(phrase: &str, passphrase: &str) -> Result<[u8; 64]> {
     let words: Vec<&str> = phrase.split_whitespace().collect();
     if ![12, 15, 18, 21, 24].contains(&words.len()) {
         return Err(Error::InvalidInput(
@@ -1022,6 +1030,25 @@ mod tests {
         );
         assert!(bip39_seed("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon", "").is_err());
         assert!(bip39_seed("abandon zzz", "").is_err());
+    }
+
+    #[test]
+    fn unicode_passphrase_and_legacy_recovery() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let standard = bip39_seed(phrase, "é").unwrap();
+        assert_eq!(standard, bip39_seed(phrase, "e\u{301}").unwrap());
+        assert_eq!(
+            hex::encode(standard),
+            "f37f8652bf7004d4bd4ba7702e70e647f54965758656423dde58d64fa725c1e8be1b0416864e10f714c0730e46f9676079b4fd4f72fcf0c09a120ae65589c091"
+        );
+        assert_eq!(
+            hex::encode(bip39_seed_legacy(phrase, "é").unwrap()),
+            "8382db9467ed68b6e4b0df26f05c04244ba9c665473060dbd7fd44df6db812b261500dc134df1efab51c29d9a4ab8bd01053cd477980b333c7c7b4d0cf73731b"
+        );
+        assert_eq!(
+            bip39_seed(phrase, "ﬁ").unwrap(),
+            bip39_seed(phrase, "fi").unwrap()
+        );
     }
 
     #[test]
