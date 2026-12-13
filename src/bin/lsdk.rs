@@ -2658,7 +2658,7 @@ async fn run(cli: Cli) -> Result<()> {
             AppCmd::Load { args, key } => {
                 let img = load_image(args)?;
                 if args.dry_run {
-                    return print_load_dry_run(args, &img);
+                    return print_load_dry_run(args, &img, None);
                 }
                 let root = read_key(&key.clone().unwrap_or_else(default_ca_path)).map_err(|e| {
                     Error::InvalidInput(format!(
@@ -3577,28 +3577,44 @@ fn load_image(a: &LoadArgs) -> Result<lsdk::loader::AppImage> {
     Ok(img)
 }
 
-/// `--dry-run`: what CREATE APP would carry, and the app hash.
-fn print_load_dry_run(a: &LoadArgs, img: &lsdk::loader::AppImage) -> Result<()> {
-    let icon = opt_hex(&a.icon, "--icon")?
-        .or_else(|| img.install_params_icon())
-        .unwrap_or_default();
-    let mut reserved = img.with_default_install_params(Some(&icon))?;
-    if a.reserve > 0 {
-        // The device isn't known on a dry run: check the page of the image's
-        // target (ELF), else none (the install checks it against the device).
-        let page = img
-            .target_id
-            .map(lsdk::loader::reserve_page_size)
-            .unwrap_or(1);
-        reserved = reserved.with_data_reserve(a.reserve, page)?;
+fn load_options<'a>(
+    args: &LoadArgs,
+    icon: Option<&'a [u8]>,
+    pattern: Option<&'a [u8]>,
+    signer: Option<&'a lsdk::scp::RootKey>,
+) -> lsdk::loader::InstallOptions<'a> {
+    lsdk::loader::InstallOptions {
+        replace: !args.no_replace,
+        signer,
+        icon,
+        reserve: args.reserve,
+        reserve_pad: args.reserve_pad,
+        reserve_pad_pattern: pattern,
+        no_flush: args.no_flush,
+        no_crc: args.no_crc,
     }
-    println!("create_app {}", hex::encode(reserved.create_app_params()?));
-    println!(
-        "create_app (pre-1.4) {}",
-        hex::encode(img.create_app_params_pre_1_4(&icon, a.reserve)?)
-    );
-    if let Some(t) = img.target_id {
-        println!("app hash {}", hex::encode(reserved.app_hash(t)?));
+}
+
+/// Preview CREATE_APP and the app hash without accessing any private key.
+fn print_load_dry_run(
+    a: &LoadArgs,
+    img: &lsdk::loader::AppImage,
+    device_target: Option<u32>,
+) -> Result<()> {
+    let icon = opt_hex(&a.icon, "--icon")?;
+    let pattern = opt_hex(&a.reserve_pad_pattern, "--reserve-pad-pattern")?;
+    let opts = load_options(a, icon.as_deref(), pattern.as_deref(), None);
+    let plan = lsdk::loader::prepare_install(img, device_target, &opts)?;
+    println!("create_app {}", hex::encode(plan.create_params));
+    if let Some(hash) = plan.app_hash {
+        println!("app hash {}", hex::encode(hash));
+    } else {
+        eprintln!("> target unknown, reserve alignment and app hash require the device");
+        // Also show the alternative layout for pre-1.4 Nano S firmware.
+        match lsdk::loader::prepare_install(img, Some(0x3110_0002), &opts) {
+            Ok(old) => println!("create_app (pre-1.4) {}", hex::encode(old.create_params)),
+            Err(e) => eprintln!("> pre-1.4 layout unavailable: {e}"),
+        }
     }
     Ok(())
 }
@@ -3617,16 +3633,7 @@ async fn install_loaded(
         (None, true) => Some(root.clone()),
         (None, false) => None,
     };
-    let opts = lsdk::loader::InstallOptions {
-        replace: !a.no_replace,
-        signer: signer.as_ref(),
-        icon: icon.as_deref(),
-        reserve: a.reserve,
-        reserve_pad: a.reserve_pad,
-        reserve_pad_pattern: pattern.as_deref(),
-        no_flush: a.no_flush,
-        no_crc: a.no_crc,
-    };
+    let opts = load_options(a, icon.as_deref(), pattern.as_deref(), signer.as_ref());
     lsdk::loader::install_app_with(chan, img, &opts, &mut |sent, total| {
         eprint!("\r> loading {sent}/{total}");
         if sent == total {
@@ -3997,7 +4004,7 @@ async fn scp_console_cmd(
         ConsoleCmd::Install(a) => {
             let img = load_image(&a)?;
             if a.dry_run {
-                print_load_dry_run(&a, &img)?;
+                print_load_dry_run(&a, &img, Some(chan.version.target_id))?;
             } else {
                 install_loaded(chan, &a, &img, root).await?;
             }
@@ -4237,6 +4244,30 @@ mod tests {
                 .check(&DeviceIdentity::usb(&usb("b", "")))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dry_run_validates_before_install() {
+        let img = lsdk::loader::AppImage::from_ihex(":0100000001FE\n:00000001FF", "x").unwrap();
+        for (args, valid) in [
+            ("--reserve 512 --reserve-pad 513", false),
+            ("--reserve-pad 1", false),
+            (
+                "--reserve 512 --reserve-pad 5 --reserve-pad-pattern zz",
+                false,
+            ),
+            (
+                "--reserve 512 --reserve-pad 5 --reserve-pad-pattern ff",
+                true,
+            ),
+        ] {
+            let line = format!("install app.hex --dry-run {args}");
+            let parsed = ConsoleLine::try_parse_from(console_words(&line).unwrap()).unwrap();
+            let ConsoleCmd::Install(load) = parsed.cmd else {
+                panic!()
+            };
+            assert_eq!(print_load_dry_run(&load, &img, None).is_ok(), valid);
+        }
     }
 
     #[test]

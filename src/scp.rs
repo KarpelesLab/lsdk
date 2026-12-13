@@ -31,6 +31,8 @@ use crate::os::OsVersion;
 use crate::transport::Transport;
 
 const MAC_LEN: usize = 14;
+/// 239 plaintext bytes including the instruction.
+pub(crate) const MAX_COMMAND_DATA: usize = 238;
 
 /// Secure instruction codes (first plaintext byte of `INS_SECURE_COMMAND`).
 pub mod ins {
@@ -705,11 +707,11 @@ impl<'d, T: Transport> SecureChannel<'d, T> {
 
     /// Send a secure command (`ins` + `data`), returning the decrypted response.
     pub async fn exchange(&mut self, ins: u8, data: &[u8]) -> Result<Vec<u8>> {
-        let mut plain = vec![ins];
-        plain.extend_from_slice(data);
-        if plain.len() > 239 {
+        if data.len() > MAX_COMMAND_DATA {
             return Err(Error::InvalidInput("secure command too long".into()));
         }
+        let mut plain = vec![ins];
+        plain.extend_from_slice(data);
         if std::env::var_os("LSDK_DEBUG").is_some() {
             eprintln!(
                 "> sec e000 {:02x} len={}: {}",

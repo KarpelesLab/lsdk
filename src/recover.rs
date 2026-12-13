@@ -315,16 +315,16 @@ impl RecoverConfig {
             )));
         }
         // Secure commands carry up to 239 bytes including INS, LV and SIV tag.
-        if self.idv(false)?.len() + 18 > 239 {
+        if self.idv(false)?.len() + 17 > crate::scp::MAX_COMMAND_DATA {
             return Err(Error::InvalidInput("Recover identity too long".into()));
         }
         let mut paths = BTreeSet::new();
         let mut keys = BTreeSet::from([RootKey::from_hex(&self.orchestrator.key)?.to_bytes()]);
         for p in &self.providers {
             let name = &p.name;
-            // INS + selector + format + role + 3 LV prefixes + public key + DER signature.
+            // Selector + format + role + 3 LV prefixes + public key + DER signature.
             if name.is_empty()
-                || name.len() + 7 + 65 + 72 > 239
+                || name.len() + 6 + 65 + 72 > crate::scp::MAX_COMMAND_DATA
                 || name.trim() != name
                 || name == "."
                 || name == ".."

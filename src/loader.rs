@@ -11,7 +11,7 @@
 //! chunks, `FLUSH`, `CRC`, and finally `COMMIT`.
 
 use crate::error::{Error, Result};
-use crate::scp::{SecureChannel, ins};
+use crate::scp::{MAX_COMMAND_DATA, SecureChannel, ins};
 use crate::transport::Transport;
 
 /// A contiguous memory area of the image.
@@ -44,12 +44,14 @@ pub struct AppImage {
 }
 
 fn rd16(b: &[u8], o: usize) -> Result<u16> {
-    b.get(o..o + 2)
+    b.get(o..)
+        .and_then(|s| s.get(..2))
         .map(|x| u16::from_le_bytes([x[0], x[1]]))
         .ok_or_else(|| Error::InvalidInput("truncated ELF".into()))
 }
 fn rd32(b: &[u8], o: usize) -> Result<u32> {
-    b.get(o..o + 4)
+    b.get(o..)
+        .and_then(|s| s.get(..4))
         .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
         .ok_or_else(|| Error::InvalidInput("truncated ELF".into()))
 }
@@ -83,6 +85,23 @@ fn merge(mut segs: Vec<Area>) -> Vec<Area> {
     out
 }
 
+/// End of sorted, non-overlapping areas in the device's 32-bit address space.
+fn checked_end(areas: &[Area]) -> Result<u32> {
+    let mut end = 0;
+    for a in areas {
+        if a.address < end || a.data.is_empty() {
+            return Err(Error::InvalidInput(
+                "overlapping, unordered or empty app areas".into(),
+            ));
+        }
+        end = u32::try_from(a.data.len())
+            .ok()
+            .and_then(|n| a.address.checked_add(n))
+            .ok_or_else(|| Error::InvalidInput("app area exceeds address space".into()))?;
+    }
+    Ok(end)
+}
+
 impl AppImage {
     /// Parse an app ELF (32-bit little endian, as built by the SDKs).
     pub fn from_elf(elf: &[u8]) -> Result<Self> {
@@ -103,6 +122,15 @@ impl AppImage {
         let shnum = rd16(elf, 0x30)? as usize;
         let shstrndx = rd16(elf, 0x32)? as usize;
 
+        let table = |offset: usize, count: usize, stride: usize, min: usize| -> Result<()> {
+            if count != 0 && (stride < min || offset.saturating_add(count * stride) > elf.len()) {
+                return Err(Error::InvalidInput("invalid ELF header table".into()));
+            }
+            Ok(())
+        };
+        table(phoff, phnum, phentsize, 32)?;
+        table(shoff, shnum, shentsize, 40)?;
+
         // Loadable segments, at their physical (load) address, as objcopy does.
         let mut segs = Vec::new();
         for i in 0..phnum {
@@ -117,7 +145,8 @@ impl AppImage {
                 continue;
             }
             let data = elf
-                .get(offset..offset + filesz)
+                .get(offset..)
+                .and_then(|s| s.get(..filesz))
                 .ok_or_else(|| Error::InvalidInput("ELF segment out of bounds".into()))?;
             segs.push(Area {
                 address: paddr,
@@ -127,6 +156,9 @@ impl AppImage {
 
         // Sections: metadata and symbols.
         let sh = |i: usize| -> Result<(u32, u32, u32, u32, u32)> {
+            if i >= shnum {
+                return Err(Error::InvalidInput("invalid ELF section index".into()));
+            }
             let o = shoff + i * shentsize;
             Ok((
                 rd32(elf, o)?,
@@ -145,10 +177,15 @@ impl AppImage {
         let mut symbols = std::collections::HashMap::new();
         for i in 0..shnum {
             let (name_off, kind, offset, size, link) = sh(i)?;
-            let name = cstr(elf, shstr_off + name_off as usize);
-            let content = elf
-                .get(offset as usize..(offset + size) as usize)
-                .unwrap_or_default();
+            let name = cstr(elf, shstr_off.saturating_add(name_off as usize));
+            let content = if kind == 8 {
+                // SHT_NOBITS has no file contents.
+                &[][..]
+            } else {
+                elf.get(offset as usize..)
+                    .and_then(|s| s.get(..size as usize))
+                    .ok_or_else(|| Error::InvalidInput("ELF section out of bounds".into()))?
+            };
             if let Some(field) = name
                 .strip_prefix("ledger.")
                 .or_else(|| name.strip_prefix(".ledger."))
@@ -167,7 +204,10 @@ impl AppImage {
                 let (_, _, str_off, _, _) = sh(link as usize)?;
                 for k in 0..(size as usize / 16) {
                     let so = offset as usize + k * 16;
-                    let sname = cstr(elf, str_off as usize + rd32(elf, so)? as usize);
+                    let sname = cstr(
+                        elf,
+                        (str_off as usize).saturating_add(rd32(elf, so)? as usize),
+                    );
                     symbols.insert(sname, rd32(elf, so + 4)?);
                 }
             }
@@ -185,6 +225,8 @@ impl AppImage {
                     "ELF has no ledger.app_name section (build it with a recent SDK)".into(),
                 )
             })?;
+        let areas = merge(segs);
+        checked_end(&areas)?;
         Ok(Self {
             name,
             version: meta.get("app_version").cloned().filter(|v| !v.is_empty()),
@@ -197,7 +239,7 @@ impl AppImage {
             data_size: sym_diff("_nvram_data", "_envram_data"),
             install_params_size: sym_diff("_install_parameters", "_einstall_parameters"),
             entry,
-            areas: merge(segs),
+            areas,
         })
     }
 
@@ -232,19 +274,30 @@ impl AppImage {
             let len = raw[0] as usize;
             let addr = u16::from_be_bytes([raw[1], raw[2]]) as u32;
             let data = &raw[4..4 + len];
-            match raw[3] {
-                0x00 => segs.push(Area {
+            match (raw[3], addr, data) {
+                (0x00, _, _) => segs.push(Area {
                     address: base + addr,
                     data: data.to_vec(),
                 }),
-                0x01 => break,
-                0x02 => base = (u16::from_be_bytes([data[0], data[1]]) as u32) << 4,
-                0x04 => base = (u16::from_be_bytes([data[0], data[1]]) as u32) << 16,
-                0x05 => entry = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]])),
-                _ => {}
+                (0x01, 0, []) => break,
+                (0x02, 0, [a, b]) => base = u32::from(u16::from_be_bytes([*a, *b])) << 4,
+                (0x03, 0, [a, b, c, d]) => {
+                    let cs = u32::from(u16::from_be_bytes([*a, *b]));
+                    let ip = u32::from(u16::from_be_bytes([*c, *d]));
+                    entry = Some((cs << 4) + ip);
+                }
+                (0x04, 0, [a, b]) => base = u32::from(u16::from_be_bytes([*a, *b])) << 16,
+                (0x05, 0, [a, b, c, d]) => entry = Some(u32::from_be_bytes([*a, *b, *c, *d])),
+                _ => {
+                    return Err(Error::InvalidInput(format!(
+                        "hex line {}: invalid record",
+                        n + 1
+                    )));
+                }
             }
         }
         let areas = merge(segs);
+        checked_end(&areas)?;
         let min = areas.first().map(|a| a.address).unwrap_or(0);
         Ok(Self {
             name: name.to_string(),
@@ -268,15 +321,16 @@ impl AppImage {
     pub fn image_size(&self) -> u32 {
         self.areas
             .last()
-            .map(|a| a.address + a.data.len() as u32)
+            .map(|a| a.address.saturating_add(a.data.len() as u32))
             .unwrap_or(0)
-            - self.min_address()
+            .saturating_sub(self.min_address())
     }
 
     /// Code length declared to the device.
     pub fn code_length(&self) -> Result<u32> {
-        self.image_size()
-            .checked_sub(self.data_size + self.install_params_size)
+        let size = checked_end(&self.areas)? - self.min_address();
+        size.checked_sub(self.data_size)
+            .and_then(|n| n.checked_sub(self.install_params_size))
             .ok_or_else(|| {
                 Error::InvalidInput("image smaller than its data + install params".into())
             })
@@ -300,9 +354,17 @@ impl AppImage {
 impl AppImage {
     /// The install parameters block (TLVs at the end of the image).
     pub fn install_params(&self) -> Vec<u8> {
-        let img = self.flat_image();
-        let n = (self.install_params_size as usize).min(img.len());
-        img[img.len() - n..].to_vec()
+        let n = self.install_params_size.min(self.image_size());
+        let start = self.min_address() + (self.image_size() - n);
+        let mut params = vec![0; n as usize];
+        for area in &self.areas {
+            let skip = start.saturating_sub(area.address) as usize;
+            if let Some(data) = area.data.get(skip..) {
+                let offset = area.address.saturating_sub(start) as usize;
+                params[offset..offset + data.len()].copy_from_slice(data);
+            }
+        }
+        params
     }
 
     /// The icon from the install parameters (tag 3), if any.
@@ -340,6 +402,7 @@ impl AppImage {
         if icon.len() > 255 || self.name.len() > 255 {
             return Err(Error::InvalidInput("app name or icon too long".into()));
         }
+        self.code_length()?;
         let len = (self.image_size() - self.install_params_size)
             .checked_add(reserve)
             .ok_or_else(|| Error::InvalidInput("reserve too large".into()))?;
@@ -383,12 +446,13 @@ impl AppImage {
             p.extend(tlv(0x03, i)?);
         }
         p.extend(tlv(0x04, &[0xff])?);
+        let address = checked_end(&self.areas)?;
+        address
+            .checked_add(p.len() as u32)
+            .ok_or_else(|| Error::InvalidInput("install parameters exceed address space".into()))?;
         let mut img = self.clone();
         img.install_params_size = p.len() as u32;
-        img.areas.push(Area {
-            address: self.min_address() + self.image_size(),
-            data: p,
-        });
+        img.areas.push(Area { address, data: p });
         img.areas = merge(img.areas);
         Ok(img)
     }
@@ -400,17 +464,19 @@ impl AppImage {
     /// linker scripts, so `reserve` must be a multiple of it. The reserved
     /// bytes are not part of any area: they are not loaded.
     pub fn with_data_reserve(&self, reserve: u32, page: u32) -> Result<AppImage> {
-        if !reserve.is_multiple_of(page) {
+        if page == 0 || !reserve.is_multiple_of(page) {
             return Err(Error::InvalidInput(format!(
-                "reserve must be a multiple of the {page}-byte flash page, e.g. {}",
-                reserve.div_ceil(page) * page
+                "reserve must be a multiple of the {page}-byte flash page"
             )));
         }
-        let ip_start = self.min_address() + self.image_size() - self.install_params_size;
+        self.code_length()?;
+        let end = self.min_address() + self.image_size();
+        let ip_start = end - self.install_params_size;
         let shift = |a: u32| {
             a.checked_add(reserve)
                 .ok_or_else(|| Error::InvalidInput("reserve too large".into()))
         };
+        shift(end)?;
         let mut areas = Vec::new();
         for a in &self.areas {
             let end = a.address + a.data.len() as u32;
@@ -466,14 +532,33 @@ impl AppImage {
         out
     }
 
+    // Hash sparse images without allocating a buffer the size of the gaps.
+    fn hash_with_prefix(&self, prefix: &[u8]) -> Result<[u8; 32]> {
+        use purecrypto::hash::{Digest, Sha256};
+        checked_end(&self.areas)?;
+        let mut hash = Sha256::new();
+        hash.update(prefix);
+        let mut pos = self.min_address();
+        for area in &self.areas {
+            let mut gap = (area.address - pos) as usize;
+            while gap != 0 {
+                let n = gap.min(4096);
+                hash.update(&[0; 4096][..n]);
+                gap -= n;
+            }
+            hash.update(&area.data);
+            pos = area.address + area.data.len() as u32;
+        }
+        Ok(hash.finalize())
+    }
+
     /// Application hash on firmware before 1.4: just `sha256(image bytes)`
     /// — neither the target id nor the CREATE_APP parameters are covered
     /// (per ledgerblue hexLoader.load: createappParams is None there, the
     /// target id is only hashed from 1.4 on).
     pub fn app_hash_pre_1_4(&self) -> Result<[u8; 32]> {
-        Ok(purecrypto::hash::sha256(
-            &self.without_install_params().flat_image(),
-        ))
+        self.code_length()?;
+        self.without_install_params().hash_with_prefix(&[])
     }
 
     /// Application hash the device accumulates over a 1.4+ load and verifies
@@ -489,8 +574,7 @@ impl AppImage {
             d.extend_from_slice(&target_id.to_be_bytes());
         }
         d.extend(self.create_app_params()?);
-        d.extend(self.flat_image());
-        Ok(purecrypto::hash::sha256(&d))
+        self.hash_with_prefix(&d)
     }
 }
 
@@ -589,74 +673,91 @@ pub async fn install_app<T: Transport>(
     .await
 }
 
-/// Install an app with options (replace, signature).
-pub async fn install_app_with<T: Transport>(
-    chan: &mut SecureChannel<'_, T>,
+/// Validated data for an app install. The payload and hash can be previewed
+/// without opening a device or changing its state.
+pub struct PreparedInstall {
+    /// Unencrypted CREATE_APP payload (without the instruction byte).
+    pub create_params: Vec<u8>,
+    /// Digest used for signing, when the target is known.
+    pub app_hash: Option<[u8; 32]>,
+    image: AppImage,
+    commit: Vec<u8>,
+    reserve_last: Option<u32>,
+}
+
+/// Validate a load and prepare all locally generated commands, including the
+/// commit signature when requested. Pass the device target id when known.
+/// With neither a device id nor an image target, preview the modern layout
+/// without signing, hashing or checking target-specific reserve alignment.
+pub fn prepare_install(
     image: &AppImage,
+    target_id: Option<u32>,
     opts: &InstallOptions<'_>,
-    on_progress: &mut dyn FnMut(usize, usize),
-) -> Result<()> {
-    let replace = opts.replace;
-    if let Some(t) = image.target_id
-        && t != chan.version.target_id
+) -> Result<PreparedInstall> {
+    if let (Some(t), Some(device)) = (image.target_id, target_id)
+        && t != device
     {
         return Err(Error::InvalidInput(format!(
-            "app built for target 0x{t:08x}, device is 0x{:08x}",
-            chan.version.target_id
+            "app built for target 0x{t:08x}, device is 0x{device:08x}"
         )));
     }
-    if replace {
-        match chan.delete_app(&image.name).await {
-            Ok(()) | Err(Error::Status(_)) => {} // not installed
-            Err(e) => return Err(e),
-        }
+    let target = target_id.or(image.target_id);
+    let pre_1_4 = target.is_some_and(crate::scp::is_pre_1_4);
+    if image.name.is_empty() || image.name.len() > MAX_COMMAND_DATA - 1 {
+        return Err(Error::InvalidInput("empty or oversized app name".into()));
     }
-    let pre_1_4 = crate::scp::is_pre_1_4(chan.version.target_id);
-    let stripped;
-    let icon = match opts.icon {
-        Some(i) => i.to_vec(),
-        None => image.install_params_icon().unwrap_or_default(),
-    };
-    let create_params;
-    let image = if pre_1_4 {
-        create_params = image.create_app_params_pre_1_4(&icon, opts.reserve)?;
-        stripped = image.without_install_params();
-        &stripped
-    } else {
-        // 1.4+ reads the name, version and icon from the install parameters:
-        // build them when the image has none (HEX), then add the reserve.
-        let mut img = image.with_default_install_params(Some(&icon))?;
-        if opts.reserve > 0 {
-            img = img.with_data_reserve(opts.reserve, reserve_page_size(chan.version.target_id))?;
-        }
-        stripped = img;
-        create_params = stripped.create_app_params()?;
-        &stripped
-    };
-    chan.exchange(ins::CREATE_APP, &create_params).await?;
     let min = image.min_address();
-    // Offset just past the reserved area: the end of the image before 1.4,
-    // the start of the install parameters after.
-    let reserve_end = if pre_1_4 {
-        image.image_size() + opts.reserve
+    let code = image.code_length()?;
+    if (image.entry & !1)
+        .checked_sub(min)
+        .is_none_or(|offset| offset >= code)
+    {
+        return Err(Error::InvalidInput("app entry point outside code".into()));
+    }
+    if opts.reserve_pad > opts.reserve {
+        return Err(Error::InvalidInput(
+            "reserve pad larger than reserve".into(),
+        ));
+    }
+    if let Some(pattern) = opts.reserve_pad_pattern
+        && (pattern.is_empty() || opts.reserve_pad == 0)
+    {
+        return Err(Error::InvalidInput(
+            "reserve pad pattern needs a nonzero pad and nonempty pattern".into(),
+        ));
+    }
+
+    let (mut prepared, create_params, reserve_end) = if pre_1_4 {
+        let embedded = opts
+            .icon
+            .is_none()
+            .then(|| image.install_params_icon())
+            .flatten();
+        let icon = opts.icon.or(embedded.as_deref()).unwrap_or_default();
+        let create = image.create_app_params_pre_1_4(icon, opts.reserve)?;
+        let stripped = image.without_install_params();
+        let end = checked_end(&stripped.areas)?
+            .checked_add(opts.reserve)
+            .ok_or_else(|| Error::InvalidInput("reserve too large".into()))?;
+        (stripped, create, end)
     } else {
-        image.image_size() - image.install_params_size
+        let mut img = image.with_default_install_params(opts.icon)?;
+        if opts.reserve != 0 {
+            let page = target.map(reserve_page_size).unwrap_or(1);
+            img = img.with_data_reserve(opts.reserve, page)?;
+        }
+        let create = img.create_app_params()?;
+        let end = checked_end(&img.areas)? - img.install_params_size;
+        (img, create, end)
     };
-    let mut areas = image.areas.clone();
-    if opts.reserve > 0 && opts.reserve_pad > 0 {
-        if opts.reserve_pad > opts.reserve {
-            return Err(Error::InvalidInput(
-                "reserve pad larger than reserve".into(),
-            ));
-        }
-        // Experimental: a pattern (zeros by default) at the end of the
-        // reserved area.
+    if create_params.len() > MAX_COMMAND_DATA {
+        return Err(Error::InvalidInput("CREATE_APP parameters too long".into()));
+    }
+    let mut reserve_last = None;
+    if opts.reserve_pad != 0 {
         let pattern = opts.reserve_pad_pattern.unwrap_or(&[0]);
-        if pattern.is_empty() {
-            return Err(Error::InvalidInput("empty reserve pad pattern".into()));
-        }
-        areas.push(Area {
-            address: min + reserve_end - opts.reserve_pad,
+        prepared.areas.push(Area {
+            address: reserve_end - opts.reserve_pad,
             data: pattern
                 .iter()
                 .copied()
@@ -664,11 +765,61 @@ pub async fn install_app_with<T: Transport>(
                 .take(opts.reserve_pad as usize)
                 .collect(),
         });
-        areas.sort_by_key(|a| a.address);
+        prepared.areas.sort_by_key(|a| a.address);
+    } else if opts.reserve != 0 {
+        reserve_last = Some(reserve_end - min - 1);
     }
+
+    let app_hash = match target {
+        Some(_) if pre_1_4 => Some(prepared.hash_with_prefix(&[])?),
+        Some(id) => Some(prepared.app_hash(id)?),
+        None => None,
+    };
+    let mut commit = if pre_1_4 {
+        // Before 1.4 COMMIT also carries the entry offset.
+        ((image.entry - min) | 1).to_be_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    if let (Some(key), Some(hash)) = (opts.signer, app_hash) {
+        let sig = key.sign_digest(&hash)?;
+        commit.push(sig.len() as u8);
+        commit.extend(sig);
+    }
+    Ok(PreparedInstall {
+        create_params,
+        app_hash,
+        image: prepared,
+        commit,
+        reserve_last,
+    })
+}
+
+/// Install an app with options (replace, signature). All layout, parameter
+/// and signing checks run before deleting a previous installation.
+pub async fn install_app_with<T: Transport>(
+    chan: &mut SecureChannel<'_, T>,
+    image: &AppImage,
+    opts: &InstallOptions<'_>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<()> {
+    let plan = prepare_install(image, Some(chan.version.target_id), opts)?;
+    if opts.replace {
+        use crate::apdu::StatusWord;
+        match chan.delete_app(&image.name).await {
+            Ok(())
+            | Err(Error::Status(
+                StatusWord::APP_NOT_FOUND | StatusWord::REFERENCED_DATA_NOT_FOUND,
+            )) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    chan.exchange(ins::CREATE_APP, &plan.create_params).await?;
+    let min = plan.image.min_address();
+    let areas = &plan.image.areas;
     let total: usize = areas.iter().map(|a| a.data.len()).sum();
     let mut sent = 0;
-    for area in &areas {
+    for area in areas {
         for (w, window) in area.data.chunks(WINDOW).enumerate() {
             let base = area.address - min + (w * WINDOW) as u32;
             chan.exchange(ins::SET_LOAD_OFFSET, &base.to_be_bytes())
@@ -691,42 +842,11 @@ pub async fn install_app_with<T: Transport>(
             }
         }
     }
-    if opts.reserve > 0 && opts.reserve_pad == 0 {
-        // Experimental: point the load offset at the last byte of the
-        // reserved area, without loading anything there.
-        let last = reserve_end - 1;
+    if let Some(last) = plan.reserve_last {
         chan.exchange(ins::SET_LOAD_OFFSET, &last.to_be_bytes())
             .await?;
     }
-    let commit = match (pre_1_4, opts.signer) {
-        (true, None) => {
-            // Before 1.4, COMMIT ("boot") carries the entry point offset.
-            ((image.entry.wrapping_sub(min)) | 1).to_be_bytes().to_vec()
-        }
-        (true, Some(key)) => {
-            // CA-signed install on firmware before 1.4 (ledgerblue `boot`):
-            // entry offset, then the DER CA signature over the image-only
-            // app hash, length-prefixed.
-            let hash = image.app_hash_pre_1_4()?;
-            let sig = key.sign_digest(&hash)?;
-            let mut d = ((image.entry.wrapping_sub(min)) | 1).to_be_bytes().to_vec();
-            d.push(sig.len() as u8);
-            d.extend(sig);
-            d
-        }
-        (false, Some(key)) => {
-            // As ledgerblue's hashApp: gaps (the unloaded reserve) count as
-            // zeros; the reserve pad is part of the image.
-            let mut hashed = image.clone();
-            hashed.areas = areas.clone();
-            let sig = key.sign_digest(&hashed.app_hash(chan.version.target_id)?)?;
-            let mut d = vec![sig.len() as u8];
-            d.extend(sig);
-            d
-        }
-        (false, None) => Vec::new(),
-    };
-    chan.exchange(ins::COMMIT, &commit).await?;
+    chan.exchange(ins::COMMIT, &plan.commit).await?;
     Ok(())
 }
 
@@ -798,6 +918,142 @@ mod tests {
         assert_eq!(img.min_address(), 0x40000);
         assert_eq!(img.areas[0].data.len(), 16);
         assert_eq!(img.entry, 0x41235);
+    }
+
+    #[test]
+    fn malformed_ihex_record_lengths() {
+        for line in [
+            ":00000002FE",
+            ":00000004FC",
+            ":00000005FB",
+            ":0100000200FD",
+            ":020000050000F9",
+            ":03000004000000F9",
+        ] {
+            assert!(AppImage::from_ihex(line, "x").is_err(), "{line}");
+        }
+    }
+
+    fn sample() -> AppImage {
+        AppImage::from_ihex(":0400000000010203F6\n:00000001FF", "Test").unwrap()
+    }
+
+    #[test]
+    fn preflight_rejects_invalid_layouts() {
+        let opts = InstallOptions::default();
+        for target in [None, Some(0x3110_0002), Some(0x3110_0004)] {
+            let mut img = sample();
+            img.data_size = u32::MAX;
+            img.install_params_size = 2;
+            assert!(prepare_install(&img, target, &opts).is_err());
+            let mut img = sample();
+            img.entry = 4;
+            assert!(prepare_install(&img, target, &opts).is_err());
+            let mut img = sample();
+            img.areas.push(img.areas[0].clone());
+            assert!(prepare_install(&img, target, &opts).is_err());
+            let mut img = sample();
+            img.areas[0].address = u32::MAX - 2;
+            assert!(prepare_install(&img, target, &opts).is_err());
+            let reserve = InstallOptions {
+                reserve: u32::MAX,
+                ..Default::default()
+            };
+            assert!(prepare_install(&sample(), target, &reserve).is_err());
+        }
+        let opts = InstallOptions {
+            icon: Some(&[0; 230]),
+            ..Default::default()
+        };
+        assert!(prepare_install(&sample(), Some(0x3110_0002), &opts).is_err());
+    }
+
+    #[test]
+    fn preflight_hash_includes_pad_and_gaps() {
+        let opts = InstallOptions {
+            reserve: 512,
+            reserve_pad: 3,
+            reserve_pad_pattern: Some(&[0xaa, 0xbb]),
+            ..Default::default()
+        };
+        for target in [0x3110_0002u32, 0x3110_0003, 0x3110_0004] {
+            let plan = prepare_install(&sample(), Some(target), &opts).unwrap();
+            let mut expected = Vec::new();
+            if target & 15 > 3 {
+                expected.extend(target.to_be_bytes());
+            }
+            if target & 15 > 2 {
+                expected.extend(&plan.create_params);
+            }
+            expected.extend([0, 1, 2, 3]);
+            expected.extend([0; 509]);
+            expected.extend([0xaa, 0xbb, 0xaa]);
+            if target & 15 > 2 {
+                expected.extend(
+                    sample()
+                        .with_default_install_params(None)
+                        .unwrap()
+                        .install_params(),
+                );
+            }
+            assert_eq!(plan.app_hash, Some(purecrypto::hash::sha256(&expected)));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn invalid_replacement_sends_no_secure_commands() {
+        use crate::transport::keyfile::KeyFileTransport;
+        use crate::{Device, scp::RootKey};
+
+        let ini = format!(
+            "[device_key]\nd={}\n[certificate]\nheader=0102\n[signature]\nder=3045\n",
+            "07".repeat(32)
+        );
+        let device = Device::new(KeyFileTransport::parse(&ini).unwrap());
+        let host = RootKey::from_bytes(&[3u8; 32]).unwrap();
+        let mut chan = SecureChannel::open(&device, &host, &mut |_| {})
+            .await
+            .unwrap();
+        let img = sample();
+        let opts = InstallOptions {
+            replace: true,
+            reserve: 512,
+            reserve_pad: 513,
+            ..Default::default()
+        };
+        assert!(
+            install_app_with(&mut chan, &img, &opts, &mut |_, _| {})
+                .await
+                .is_err()
+        );
+        assert!(device.transport().take_firmware_stream().is_none());
+
+        let opts = InstallOptions {
+            reserve_pad: 1,
+            reserve_pad_pattern: Some(&[]),
+            ..opts
+        };
+        assert!(
+            install_app_with(&mut chan, &img, &opts, &mut |_, _| {})
+                .await
+                .is_err()
+        );
+        assert!(device.transport().take_firmware_stream().is_none());
+
+        let opts = InstallOptions {
+            reserve_pad_pattern: Some(&[0x42]),
+            signer: Some(&host),
+            ..opts
+        };
+        let plan = prepare_install(&img, Some(chan.version.target_id), &opts).unwrap();
+        install_app_with(&mut chan, &img, &opts, &mut |_, _| {})
+            .await
+            .unwrap();
+        let stream = device.transport().take_firmware_stream().unwrap();
+        assert!(stream.contains(&format!("CREATE_APP {}", hex::encode(plan.create_params))));
+        assert!(stream.contains("LOAD 000042"));
+        assert!(stream.contains("COMMIT"));
     }
 
     #[test]
