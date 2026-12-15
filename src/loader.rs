@@ -144,6 +144,17 @@ impl AppImage {
             if filesz == 0 {
                 continue;
             }
+            // Skip segments loaded into the Cortex-M SRAM aperture. The Nano S
+            // link script emits the .data initializer as its own PT_LOAD at its
+            // SRAM VMA (0x20000000, filesz > 0), but that copy is not part of
+            // the flashed app image: the initializer also lives inside the code
+            // image and the app copies it to RAM at startup, so the
+            // authoritative loader (ledgerblue) flashes only the code region.
+            // Including it would make code_length span from SRAM up to the code
+            // VMA (Nano S code is at 0xc0d00000), overflowing CREATE_APP.
+            if (0x2000_0000..0x4000_0000).contains(&paddr) {
+                continue;
+            }
             let data = elf
                 .get(offset..)
                 .and_then(|s| s.get(..filesz))
@@ -430,6 +441,21 @@ impl AppImage {
     /// curve, no path restriction). Images that already have install
     /// parameters are returned unchanged.
     pub fn with_default_install_params(&self, icon: Option<&[u8]>) -> Result<AppImage> {
+        // `ff`: any curve, no path restriction.
+        self.with_install_params(icon, &[0xff])
+    }
+
+    /// As [`with_default_install_params`], but with an explicit derivation
+    /// restriction for tag 4 instead of the unrestricted `ff`. `derive` is the
+    /// blob ledgerblue builds from `--curve`/`--path`: a curve-mask byte
+    /// (secp256k1 `0x01`, secp256r1 `0x02`, ed25519 `0x04`, slip21 `0x08`,
+    /// bls12381g1 `0x10`, bls12377g1 `0x20`, jubjub `0x40`; `0xff` for any)
+    /// followed by each BIP-32 path as `count || u32be...`
+    /// ([`crate::path::DerivationPath::encode`]). Lets HEX/legacy builds that
+    /// carry no install parameters be loaded with the same path lock the
+    /// original build declared. Images that already have install parameters
+    /// are returned unchanged.
+    pub fn with_install_params(&self, icon: Option<&[u8]>, derive: &[u8]) -> Result<AppImage> {
         if self.install_params_size > 0 {
             return Ok(self.clone());
         }
@@ -445,7 +471,7 @@ impl AppImage {
         if let Some(i) = icon.filter(|i| !i.is_empty()) {
             p.extend(tlv(0x03, i)?);
         }
-        p.extend(tlv(0x04, &[0xff])?);
+        p.extend(tlv(0x04, derive)?);
         let address = checked_end(&self.areas)?;
         address
             .checked_add(p.len() as u32)

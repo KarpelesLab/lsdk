@@ -718,6 +718,18 @@ struct LoadArgs {
     /// Experimental: skip the CRC check after each 64 KiB window.
     #[arg(long)]
     no_crc: bool,
+    /// Lock BIP-32 derivation to this curve (repeatable): secp256k1,
+    /// secp256r1, ed25519, bls12381g1, bls12377g1, jubjub. For a HEX/legacy
+    /// build that carries no install parameters, this builds the derivation
+    /// restriction ledgerblue would from --curve, so the app keeps the path
+    /// lock the original build declared. Ignored if the image already has
+    /// install parameters (e.g. a modern ELF).
+    #[arg(long)]
+    curve: Vec<String>,
+    /// Lock derivation to this BIP-32 path (repeatable), e.g. "44'/0'/0'".
+    /// Used with --curve to build the derivation restriction.
+    #[arg(long)]
+    path: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -3625,6 +3637,33 @@ fn opt_hex(v: &Option<String>, what: &str) -> Result<Option<Vec<u8>>> {
         .map_err(|e| Error::InvalidInput(format!("{what}: {e}")))
 }
 
+/// Build the tag-4 derivation restriction (a curve-mask byte then each BIP-32
+/// path as `count || u32be...`), exactly as ledgerblue's loadApp does from
+/// `--curve`/`--path`. No curve means the mask `0xff` (any curve).
+fn derivation_restriction(curves: &[String], paths: &[String]) -> Result<Vec<u8>> {
+    let mut mask: u8 = if curves.is_empty() { 0xff } else { 0 };
+    for c in curves {
+        mask |= match c.as_str() {
+            "secp256k1" => 0x01,
+            "secp256r1" => 0x02,
+            "ed25519" => 0x04,
+            "bls12381g1" => 0x10,
+            "bls12377g1" => 0x20,
+            "jubjub" => 0x40,
+            other => return Err(Error::InvalidInput(format!("unknown curve {other:?}"))),
+        };
+    }
+    let mut blob = vec![mask];
+    for p in paths {
+        if p.is_empty() {
+            continue;
+        }
+        let dp: lsdk::path::DerivationPath = p.parse()?;
+        blob.extend(dp.encode());
+    }
+    Ok(blob)
+}
+
 /// Read an app image (ELF or Intel HEX) and apply the `LoadArgs` overrides.
 fn load_image(a: &LoadArgs) -> Result<lsdk::loader::AppImage> {
     let raw = std::fs::read(&a.file)
@@ -3656,6 +3695,10 @@ fn load_image(a: &LoadArgs) -> Result<lsdk::loader::AppImage> {
     }
     if a.legacy_layout {
         img.api_level = None;
+    }
+    if !a.curve.is_empty() || !a.path.is_empty() {
+        let derive = derivation_restriction(&a.curve, &a.path)?;
+        img = img.with_install_params(None, &derive)?;
     }
     eprintln!(
         "{} {} (flags 0x{:x}, api {:?}, {} bytes, target {})",
