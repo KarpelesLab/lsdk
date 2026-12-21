@@ -1458,9 +1458,13 @@ impl DeviceIdentity {
                     model: m,
                 },
             ) => {
-                let matches_id = match serial {
-                    Some(_) => serial == s,
-                    None => path == p,
+                // The OS reports the placeholder serial "0001" while the
+                // bootloader reports the MCU serial: the serial only
+                // identifies the device when both sides report a real one.
+                let real = |s: &Option<String>| s.clone().filter(|s| s != "0001");
+                let matches_id = match (real(serial), real(s)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => path == p,
                 };
                 matches_id && (model.is_none() || m.is_none() || model == m)
             }
@@ -4433,6 +4437,15 @@ mod tests {
             DeviceIdentity::usb(&usb("a", ""))
                 .check(&DeviceIdentity::usb(&usb("b", "")))
                 .is_err()
+        );
+        // OS placeholder serial vs bootloader MCU serial: matched by path.
+        let os = DeviceIdentity::usb(&usb("a", "0001"));
+        assert!(os.check(&DeviceIdentity::usb(&usb("a", "203A3748484E"))).is_ok());
+        assert!(os.check(&DeviceIdentity::usb(&usb("b", "203A3748484E"))).is_err());
+        assert!(
+            DeviceIdentity::usb(&usb("a", "203A3748484E"))
+                .check(&DeviceIdentity::usb(&usb("a", "0001")))
+                .is_ok()
         );
     }
 
