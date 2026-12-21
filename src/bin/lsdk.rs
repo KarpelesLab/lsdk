@@ -4440,8 +4440,14 @@ mod tests {
         );
         // OS placeholder serial vs bootloader MCU serial: matched by path.
         let os = DeviceIdentity::usb(&usb("a", "0001"));
-        assert!(os.check(&DeviceIdentity::usb(&usb("a", "203A3748484E"))).is_ok());
-        assert!(os.check(&DeviceIdentity::usb(&usb("b", "203A3748484E"))).is_err());
+        assert!(
+            os.check(&DeviceIdentity::usb(&usb("a", "203A3748484E")))
+                .is_ok()
+        );
+        assert!(
+            os.check(&DeviceIdentity::usb(&usb("b", "203A3748484E")))
+                .is_err()
+        );
         assert!(
             DeviceIdentity::usb(&usb("a", "203A3748484E"))
                 .check(&DeviceIdentity::usb(&usb("a", "0001")))
