@@ -414,8 +414,9 @@ pub struct OsVersion {
     pub language_id: Option<u32>,
     /// Seed recovery service state.
     pub recover_state: Option<u32>,
-    /// Parsed flags.
-    pub flags: SeFlags,
+    /// Parsed flags. `None` in bootloader mode, where the 4 bytes in
+    /// [`Self::se_flags`] are not the OS flags.
+    pub flags: Option<SeFlags>,
 }
 
 #[cfg(feature = "serde")]
@@ -448,7 +449,7 @@ impl OsVersion {
             mcu_target_id: None,
             raw_version: raw_version.clone(),
             se_version: String::new(),
-            flags: SeFlags::parse(&se_flags),
+            flags: (!is_bootloader).then(|| SeFlags::parse(&se_flags)),
             se_flags,
             mcu_seph_version: String::new(),
             mcu_bootloader_version: String::new(),
@@ -784,10 +785,24 @@ mod tests {
         assert_eq!(v.mcu_seph_version, "5.24");
         assert_eq!(v.mcu_bootloader_version, "0.11");
         assert_eq!(v.language_id, Some(0));
-        assert!(v.flags.is_pin_validated);
-        assert!(v.flags.is_secure_connection_allowed);
+        let flags = v.flags.as_ref().unwrap();
+        assert!(flags.is_pin_validated);
+        assert!(flags.is_secure_connection_allowed);
         assert!(!v.is_bootloader);
         assert_eq!(v.recover_state, None);
+    }
+
+    #[test]
+    fn parse_version_nanosp_bootloader_has_no_flags() {
+        // Nano S Plus bootloader 3.12 with SE 1.1.1: the 4 bytes after the
+        // version are not the OS flags.
+        let d = hex::decode("0600000104332e313204f4d8aa4305312e312e310433100004").unwrap();
+        let v = OsVersion::parse(&d).unwrap();
+        assert!(v.is_bootloader);
+        assert_eq!(v.se_version, "1.1.1");
+        assert_eq!(v.se_target_id, Some(0x3310_0004));
+        assert_eq!(v.se_flags, [0xf4, 0xd8, 0xaa, 0x43]);
+        assert_eq!(v.flags, None);
     }
 
     #[test]

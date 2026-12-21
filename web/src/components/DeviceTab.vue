@@ -128,7 +128,10 @@ const quit = () => guard(quitApp)
 
       <div class="panel">
         <h2>State</h2>
-        <div v-if="v" class="row" style="gap:6px">
+        <div v-if="v && !v.flags" class="row" style="gap:6px">
+          <span class="badge warn">{{ v.isBootloader ? 'bootloader mode' : 'state unknown' }}</span>
+        </div>
+        <div v-else-if="v" class="row" style="gap:6px">
           <span class="badge" :class="v.flags.isOnboarded ? 'ok' : 'warn'">{{ v.flags.isOnboarded ? 'onboarded' : 'not onboarded' }}</span>
           <span class="badge" :class="v.flags.isPinValidated ? 'ok' : 'warn'">{{ v.flags.isPinValidated ? 'unlocked' : 'locked' }}</span>
           <span class="badge" :class="v.flags.isSecureConnectionAllowed ? 'accent' : ''">secure channel {{ v.flags.isSecureConnectionAllowed ? 'allowed' : 'not yet allowed' }}</span>

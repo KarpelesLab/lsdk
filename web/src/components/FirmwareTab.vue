@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { state, run, log, errorText, finishBootloaderUpdate, startFirmwareUpdate, rememberPlan, discardPlan, needsFinalInstall, mcuReady, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
+import { state, run, log, errorText, finishBootloaderUpdate, bootloaderReportsFirmware, startFirmwareUpdate, rememberPlan, discardPlan, needsFinalInstall, mcuReady, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
 import { renderMarkdown } from '../lib/markdown.js'
 
 const error = ref(null)
@@ -42,6 +42,7 @@ const start = () => guard(async () => {
 })
 
 const stuck = computed(() => state.bootloaderStuck)
+const knows = computed(() => bootloaderReportsFirmware(v.value))
 const finish = (force = false) => guard(async () => {
   await finishBootloaderUpdate({ force })
 })
@@ -66,13 +67,14 @@ const finish = (force = false) => guard(async () => {
       <div class="row">
         <div>
           <h2>Device in bootloader mode</h2>
-          <p class="muted small-text" style="margin:0">A firmware update may be in progress (installed firmware <span class="mono">{{ v.seVersion || '?' }}</span>, bootloader <span class="mono">{{ v.mcuBootloaderVersion }}</span>). The bootloader does not tell which MCU the firmware needs: restart the device into its OS first.</p>
+          <p v-if="knows" class="muted small-text" style="margin:0">A firmware update is waiting for its MCU (installed firmware <span class="mono">{{ v.seVersion }}</span>, bootloader <span class="mono">{{ v.mcuBootloaderVersion }}</span>). <b>Flash MCU</b> installs the MCU this firmware needs. If you entered bootloader mode on purpose, restart the device instead.</p>
+          <p v-else class="muted small-text" style="margin:0">A firmware update may be in progress (installed firmware <span class="mono">{{ v.seVersion || '?' }}</span>, bootloader <span class="mono">{{ v.mcuBootloaderVersion }}</span>). The bootloader does not tell which MCU the firmware needs: restart the device into its OS first.</p>
         </div>
         <div class="spacer"></div>
-        <button v-if="stuck" :disabled="!!state.busy" @click="finish(true)">Flash MCU</button>
-        <button class="primary" :disabled="!!state.busy" @click="finish(false)">{{ stuck ? 'Restart again' : 'Restart device' }}</button>
+        <button v-if="stuck || knows" :class="{ primary: knows }" :disabled="!!state.busy" @click="finish(true)">Flash MCU</button>
+        <button :class="{ primary: !knows }" :disabled="!!state.busy" @click="finish(false)">{{ stuck ? 'Restart again' : 'Restart device' }}</button>
       </div>
-      <p v-if="stuck" class="note">The device restarted in bootloader mode again: its OS cannot start without an MCU update. <b>Flash MCU</b> installs the MCU this bootloader supports.</p>
+      <p v-if="stuck && !knows" class="note">The device restarted in bootloader mode again: its OS cannot start without an MCU update. <b>Flash MCU</b> installs the MCU this bootloader supports.</p>
     </div>
 
     <div v-if="phase === 'restartOs'" class="panel">

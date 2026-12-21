@@ -146,6 +146,27 @@ test('an unplanned restart cannot trigger a flash and repair requires the observ
   assert.equal(state.fwResult, null)
 })
 
+test('a bootloader reporting its firmware repairs the MCU without a restart', async () => {
+  state.info = { version: { isBootloader: true, mcuBootloaderVersion: 'B' } }
+  await assert.rejects(finishBootloaderUpdate({ force: true }), /restart the device first/)
+  const bootloader = {
+    version: { isBootloader: true, mcuBootloaderVersion: '3.12', seVersion: '1.1.1', seTargetId: 0x33100004 },
+  }
+  let repairs = 0
+  state.device = Object.assign(device(bootloader), {
+    async repairMcu() {
+      repairs++
+      this.disconnected = true
+      return 'mcu'
+    },
+  })
+  state.info = bootloader
+  HwDevice.reconnectSame = async () => device(next)
+  assert.equal(await finishBootloaderUpdate({ force: true }), 'running')
+  assert.equal(repairs, 1)
+  assert.equal(state.fwPhase, null)
+})
+
 test('cancelled restart does not activate the next step', async () => {
   const pending = Promise.withResolvers()
   HwDevice.reconnectSame = () => pending.promise

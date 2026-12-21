@@ -526,6 +526,12 @@ export async function startFirmwareUpdate({ verifyOnly = false } = {}) {
   }
 }
 
+// Recent bootloaders report the installed SE firmware (version and target),
+// from which the MCU it needs is known without starting the OS.
+export function bootloaderReportsFirmware(v) {
+  return !!(v?.isBootloader && v.seVersion && v.seTargetId != null)
+}
+
 // An unplanned bootloader restart can establish that normal firmware runs.
 // It cannot establish that a particular update succeeded. Flashing an MCU
 // requires the separate repair button, even when an OS updater appears.
@@ -533,7 +539,8 @@ export async function finishBootloaderUpdate({ force = false } = {}) {
   if (state.fwPlan) throw new Error('review or discard the pending plan on the Firmware tab')
   try {
     if (force) {
-      if (!state.bootloaderStuck || !state.info?.version?.isBootloader) {
+      const v = state.info?.version
+      if (!v?.isBootloader || !(state.bootloaderStuck || bootloaderReportsFirmware(v))) {
         throw new Error('restart the device first to check whether it can start normally')
       }
       await flashWhileBootloader(null)

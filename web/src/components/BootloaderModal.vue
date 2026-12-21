@@ -2,12 +2,14 @@
 // Shown on any tab when the connected device is in bootloader mode (an
 // interrupted or ongoing firmware update): offers to finish it right away.
 import { ref, computed, watch } from 'vue'
-import { state, finishBootloaderUpdate, errorText, connect, cancel, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
+import { state, finishBootloaderUpdate, bootloaderReportsFirmware, errorText, connect, cancel, ENTER_BOOTLOADER, RESTART_OS } from '../lib/store.js'
 
 const running = ref(false)
 const done = ref(false)
 // The device restarted in bootloader mode again: its OS cannot start.
 const stuck = computed(() => state.bootloaderStuck)
+// The bootloader reports the installed firmware: its MCU is known.
+const knows = computed(() => bootloaderReportsFirmware(state.info?.version))
 const error = ref(null)
 
 const v = computed(() => state.info?.version)
@@ -69,12 +71,16 @@ function close() {
           Your {{ state.info?.model || 'device' }} is in <b>bootloader mode</b>: a firmware update
           (<span class="mono">{{ v?.seVersion || 'unknown' }}</span>) may be waiting for its MCU to be updated.
         </p>
-        <p v-if="inBootloader && !stuck && !running">
+        <p v-if="inBootloader && knows && !running">
+          <b>Flash MCU</b> installs the MCU firmware <span class="mono">{{ v.seVersion }}</span> needs, which
+          finishes the update. If you entered bootloader mode on purpose, restart the device instead.
+        </p>
+        <p v-if="inBootloader && !knows && !stuck && !running">
           The bootloader does not tell which MCU the firmware needs, so nothing is flashed from here.
           Click <b>Restart device</b>, then <b>{{ RESTART_OS.toLowerCase() }}</b>: the firmware reports
           its MCU. Review any pending update on the Firmware tab.
         </p>
-        <p v-if="stuck" class="note">
+        <p v-if="stuck && !knows" class="note">
           The device restarted in bootloader mode again: its OS cannot start without an MCU update.
           <b>Flash MCU</b> installs the MCU this bootloader supports; check the activity log for the version first.
         </p>
@@ -95,8 +101,8 @@ function close() {
           <button v-if="!running" @click="close">Close</button>
           <button v-else @click="cancel">Stop waiting</button>
           <div class="spacer"></div>
-          <button v-if="stuck" :disabled="running || !!state.busy" @click="repair(true)">Flash MCU</button>
-          <button v-if="inBootloader" class="primary" :disabled="running || !!state.busy" @click="repair(false)">{{ error || stuck ? 'Restart again' : 'Restart device' }}</button>
+          <button v-if="inBootloader && (stuck || knows)" :class="{ primary: knows }" :disabled="running || !!state.busy" @click="repair(true)">Flash MCU</button>
+          <button v-if="inBootloader" :class="{ primary: !knows }" :disabled="running || !!state.busy" @click="repair(false)">{{ error || stuck ? 'Restart again' : 'Restart device' }}</button>
         </div>
       </template>
     </div>
