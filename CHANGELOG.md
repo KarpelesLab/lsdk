@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/KarpelesLab/lsdk/compare/v0.4.0...v0.4.1) - 2026-12-21
+
+### Other
+
+- Format the placeholder serial test
+- Offer the MCU flash when the bootloader reports its firmware and drop bootloader flags
+- Match devices by path when the OS reports the placeholder serial
+- Skip SRAM ELF segments and add --curve/--path derivation lock to load
+
 ## [0.4.0](https://github.com/KarpelesLab/lsdk/compare/v0.3.1...v0.4.0) - 2026-12-13
 
 ### Other
